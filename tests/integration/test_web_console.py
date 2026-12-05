@@ -328,6 +328,22 @@ def test_runtime_settings_are_editable_in_console(web):
     assert settings.web.login_max_attempts == 4
     assert settings.web.lockout_seconds == 120
     assert web["app"].state.auth.session_ttl_seconds == 3600
+    response = client.post(
+        "/settings/115/import",
+        data={
+            "access_token": "external-access",
+            "refresh_token": "external-refresh",
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    from app.cloud115.token import TokenStore
+    imported = TokenStore(settings.cloud115.token_file).load()
+    assert imported is not None
+    assert imported.access_token == "external-access"
+    assert imported.refresh_token == "external-refresh"
+    assert imported.expires_at > 0
 
 
 def test_recovery_pack_export_and_import_in_console(web):

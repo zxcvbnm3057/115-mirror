@@ -85,7 +85,7 @@ nasbackup 115 authorize          # 打印 URL + state
 nasbackup 115 exchange --code '<code>' --state '<state>' --expected-state '<state>'
 ```
 
-Web 设置页同样支持 AppID/AppSecret/回调 URI、授权、强制刷新与状态展示。刷新严格串行（进程内 + 文件锁），遵守 60 秒频率限制；`40140116/19/20/37` 终止错误会持久化 `auth_required`，不会无效轮询。
+Web 设置页同样支持 AppID/AppSecret/回调 URI、授权、强制刷新与状态展示。也可以直接把其他工具取得的 **AccessToken + RefreshToken** 粘贴到“从其他工具导入 token”，不需要在本容器重新走授权码流程；导入会覆盖当前凭据，API 遇到失效 access token 时用 refresh token 轮换。刷新严格串行（进程内 + 文件锁），遵守 60 秒频率限制；`40140116/19/20/37` 终止错误会持久化 `auth_required`，不会无效轮询。
 
 ## 各模块说明
 

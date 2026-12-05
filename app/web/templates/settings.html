@@ -16,6 +16,14 @@
     <label>回调 URI<input name="redirect_uri" value="{{ masked['115'].redirect_uri }}"></label>
     <button class="primary" type="submit">保存凭据</button>
   </form>
+  <form method="post" action="/settings/115/import" class="stack compact" data-confirm="导入会覆盖当前 115 凭证；继续？">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <h3>从其他工具导入 token</h3>
+    <label>AccessToken<input name="access_token" type="password" autocomplete="off" required></label>
+    <label>RefreshToken<input name="refresh_token" type="password" autocomplete="off" required></label>
+    <p class="muted small">只保存到本机加密凭据文件；不会发送到除 115 Open API 之外的地址。导入后可用刷新按钮轮换。</p>
+    <button class="primary" type="submit">导入 token</button>
+  </form>
   <div class="button-row">
     <a class="button" href="/settings/115/authorize">重新授权</a>
     <form method="post" action="/settings/115/refresh" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit">强制刷新 token</button></form>

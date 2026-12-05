@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import secrets
 import shutil
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -1145,6 +1146,47 @@ async def settings_115_callback(
     response = RedirectResponse("/settings?msg=115+authorized", status_code=303)
     response.delete_cookie("nasb_oauth_state")
     return response
+
+
+@router.post("/settings/115/import")
+async def settings_115_import(
+    request: Request,
+    access_token: str = Form(""),
+    refresh_token: str = Form(""),
+    csrf_token: str = Form(""),
+):
+    check_csrf(request, csrf_token)
+    access_token = access_token.strip()
+    refresh_token = refresh_token.strip()
+    if not access_token or not refresh_token:
+        raise ValidationError("access_token and refresh_token are required")
+    ctx = context(request)
+    settings = ctx.effective_settings()
+    from app.cloud115.token import TokenManager, TokenSet
+
+    manager = TokenManager(settings.cloud115)
+    try:
+        # Import credentials obtained elsewhere.  The access token is assumed
+        # fresh for one hour; TokenManager refreshes with the refresh token when
+        # it expires or when the API reports an invalid access token.
+        now = time.time()
+        manager.store.save(
+            TokenSet(
+                access_token=access_token,
+                refresh_token=refresh_token,
+                expires_at=now + 3600.0,
+                obtained_at=now,
+                last_refresh_at=0.0,
+            )
+        )
+    finally:
+        manager.close()
+    ctx.audit.record(
+        "settings.115.import",
+        client_ip=client_ip(request),
+        details={"source": "external_tokens"},
+    )
+    return RedirectResponse("/settings?msg=115+tokens+imported", status_code=303)
 
 
 @router.post("/settings/115/refresh")
