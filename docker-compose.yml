@@ -9,23 +9,19 @@ services:
     devices:
       - /dev/zfs:/dev/zfs
     ports:
-      # The console is published on loopback by default.  Set
-      # NASB_WEB_PUBLISH_ADDR=0.0.0.0 only on a trusted management network.
+      # Set NASB_WEB_PUBLISH_ADDR=0.0.0.0 only on a trusted management network.
       - "${NASB_WEB_PUBLISH_ADDR:-127.0.0.1}:${NASB_WEB_PORT:-8787}:${NASB_WEB_PORT:-8787}"
     volumes:
       - ./config:/config
-      - ./data:/data
+      # Fixed layout: config-relative data directory from config.example.toml.
+      - ./data:/config/data
       # Example TrueNAS paths; adjust to your datasets.
       - /mnt/tank/photos:/source/photos:ro
       - /mnt/tank/restore:/restore
     environment:
-      TZ: ${TZ:-UTC}
-      # Network console access settings: these are the only deployment-level
-      # values expected to change at container start.  Configure 115
-      # credentials, repositories, retention, resources, alerts, keys and
-      # schedules in the Web console at /settings.
-      NASB_WEB_HOST: ${NASB_WEB_HOST:-0.0.0.0}
-      NASB_WEB_PORT: ${NASB_WEB_PORT:-8787}
+      # Only network-console access parameters are deployment-level.  All other
+      # settings (115, repositories, retention, resources, alerts, keys,
+      # schedules) are managed in the Web console.
       NASB_WEB_SESSION_COOKIE: ${NASB_WEB_SESSION_COOKIE:-nasb_session}
       NASB_WEB_SESSION_TTL_SECONDS: ${NASB_WEB_SESSION_TTL_SECONDS:-43200}
       NASB_WEB_LOGIN_MAX_ATTEMPTS: ${NASB_WEB_LOGIN_MAX_ATTEMPTS:-5}
@@ -33,19 +29,17 @@ services:
       NASB_WEB_LOCKOUT_SECONDS: ${NASB_WEB_LOCKOUT_SECONDS:-900}
       NASB_WEB_SECURE_COOKIES: ${NASB_WEB_SECURE_COOKIES:-false}
       NASB_WEB_TRUST_PROXY_HEADERS: ${NASB_WEB_TRUST_PROXY_HEADERS:-false}
-      NASB_WEB_SCHEDULER_ENABLED: ${NASB_WEB_SCHEDULER_ENABLED:-true}
-      NASB_WEB_SCHEDULER_POLL_SECONDS: ${NASB_WEB_SCHEDULER_POLL_SECONDS:-15}
       NASB_WEB_MAX_REQUEST_BYTES: ${NASB_WEB_MAX_REQUEST_BYTES:-2097152}
-      # Persistent paths inside the container.  Keep these on /data so a
-      # recreated container can recover the registry, keys and indexes.
-      NASB_DATA_DIR: /data
-      NASB_DB_DIR: /data/db
-      NASB_LOG_DIR: /data/logs
-      NASB_TEMP_DIR: /data/tmp
-      NASB_STATE_DIR: /data/state
-      NASB_SECRET_DIR: /data/secrets
+    command:
+      - --config
+      - /config/config.toml
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${NASB_WEB_PORT:-8787}"
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get('NASB_WEB_PORT','8787')}/healthz\", timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${NASB_WEB_PORT:-8787}/healthz', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3

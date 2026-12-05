@@ -23,7 +23,7 @@ nasbackup zfs check --dataset tank/your_dataset
 最近一次结果：
 
 ```text
-离线全量：288 passed
+离线全量：290 passed, 1 skipped
 真实 115 + Mock ZFS：2 passed（约 119s，测试根目录已清理）
 ruff check app：All checks passed
 ```
@@ -160,6 +160,7 @@ zpool create ... img -> The ZFS modules are not loaded
 | 不完整历史快照清理/后继重写 BASE | `test_purge_incomplete_historical_snapshot_and_rebase_successor` |
 | SQLite 副本缺失/catalog 版本无效 | `test_catalog_without_complete_sqlite_is_invalid` |
 | SMTP 通知/密码密封 | `test_smtp_message_and_runtime_sealing` |
+| 真实 ZFS via SSH proxy（测试专用门） | `test_zfsbox_remote.py`、`test_zfs_ssh_gate.py`（需 ZFSBOX env + `NASB_ZFS_SSH_TEST=1`） |
 | 密钥不可更换/清除 | `test_repository_key_cannot_be_replaced_or_cleared` |
 | 周期 SQLite 维护调度 | `test_scheduler_schedules_periodic_db_maintenance` |
 | 1M 路径合成压测 | `scripts/synthetic_benchmark.py` |

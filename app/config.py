@@ -149,6 +149,11 @@ class ZfsSettings:
     snapdir_required: bool = True
     mount_root: Path | None = None
     mock: bool = False
+    ssh_target: str = ""
+    ssh_port: int = 22
+    ssh_identity_file: Path | None = None
+    ssh_known_hosts: Path | None = None
+    ssh_strict_host_key: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +256,8 @@ class Settings:
                 "snapshot_prefix": self.zfs.snapshot_prefix,
                 "hold_tag": self.zfs.hold_tag,
                 "mock": self.zfs.mock,
+                "ssh_target": self.zfs.ssh_target,
+                "ssh_port": self.zfs.ssh_port,
             },
             "retention": {
                 "max_remote_snapshots": self.retention.max_remote_snapshots,
@@ -499,6 +506,21 @@ def load_settings(path: str | Path | None = None) -> Settings:
         snapdir_required=_bool(_get(zfs_raw, "snapdir_required", True), "zfs.snapdir_required"),
         mount_root=_path(mount_root_raw, base) if mount_root_raw else None,
         mock=_bool(_get(zfs_raw, "mock", False), "zfs.mock"),
+        ssh_target=str(_get(zfs_raw, "ssh_target", "")),
+        ssh_port=_int(_get(zfs_raw, "ssh_port", 22), "zfs.ssh_port", 1),
+        ssh_identity_file=(
+            _path(_get(zfs_raw, "ssh_identity_file", ""), base)
+            if _get(zfs_raw, "ssh_identity_file", "")
+            else None
+        ),
+        ssh_known_hosts=(
+            _path(_get(zfs_raw, "ssh_known_hosts", ""), base)
+            if _get(zfs_raw, "ssh_known_hosts", "")
+            else None
+        ),
+        ssh_strict_host_key=_bool(
+            _get(zfs_raw, "ssh_strict_host_key", True), "zfs.ssh_strict_host_key"
+        ),
     )
 
     retention_raw = raw.get("retention", {})

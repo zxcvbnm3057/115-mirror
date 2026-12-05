@@ -496,6 +496,12 @@ class ZfsAdapter:
         device_path: Path = Path("/dev/zfs"),
     ) -> None:
         self.settings = settings
+        if settings.ssh_target and os.environ.get("NASB_ZFS_SSH_TEST") != "1":
+            raise ZfsEnvironmentError(
+                "SSH ZFS transport is test-only (zfsbox); it is disabled in "
+                "production. Use local /dev/zfs or a production-supported "
+                "deployment path."
+            )
         self.dataset = settings.dataset
         self.hold_tag = settings.hold_tag
         self.prefix = settings.snapshot_prefix
@@ -522,7 +528,36 @@ class ZfsAdapter:
     def _invoke(
         self, args: Sequence[str], *, timeout: float | None = None
     ) -> CommandResult:
-        argv = (self.binary, *(str(arg) for arg in args))
+        if self.settings.ssh_target:
+            ssh: list[str] = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                "ConnectTimeout=15",
+                "-p",
+                str(self.settings.ssh_port),
+            ]
+            if self.settings.ssh_identity_file is not None:
+                ssh += ["-i", os.fspath(self.settings.ssh_identity_file)]
+            if self.settings.ssh_known_hosts is not None:
+                ssh += [
+                    "-o",
+                    f"UserKnownHostsFile={os.fspath(self.settings.ssh_known_hosts)}",
+                ]
+            if not self.settings.ssh_strict_host_key:
+                ssh += ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+            ssh += [
+                self.settings.ssh_target,
+                "--",
+                self.binary,
+                *(str(arg) for arg in args),
+            ]
+            argv = tuple(ssh)
+        else:
+            argv = (self.binary, *(str(arg) for arg in args))
         if any("\x00" in arg for arg in argv):
             raise ZfsError("refusing to execute a command containing NUL")
         return self.runner.run(
@@ -632,9 +667,12 @@ class ZfsAdapter:
             "binary": self.binary,
             "mock": bool(self.settings.mock),
             "device_path": str(self.device_path),
-            "device_present": True
-            if self.settings.mock
-            else self.device_path.exists(),
+            "device_present": bool(
+                self.settings.mock
+                or self.settings.ssh_target
+                or self.device_path.exists()
+            ),
+            "ssh_target": self.settings.ssh_target,
             "dataset": self.dataset,
         }
         try:
@@ -673,8 +711,10 @@ class ZfsAdapter:
         Environment problems are collected in ``problems`` and never raised.
         """
         problems: list[str] = []
-        device_present = (
-            True if self.settings.mock else self.device_path.exists()
+        device_present = bool(
+            self.settings.mock
+            or self.settings.ssh_target
+            or self.device_path.exists()
         )
         if not device_present:
             problems.append(
@@ -764,9 +804,9 @@ class ZfsAdapter:
         except ZfsError as exc:
             problems.append(f"cannot read dataset snapdir: {exc.message}")
 
-        snapshot_dir_readable = False
+        snapshot_dir_readable = bool(self.settings.ssh_target)
         snapshot_path: Path | None = None
-        if mountpoint and os.path.isabs(mountpoint):
+        if not self.settings.ssh_target and mountpoint and os.path.isabs(mountpoint):
             snapshot_path = Path(mountpoint) / ".zfs" / "snapshot"
             try:
                 snapshot_dir_readable = snapshot_path.is_dir() and os.access(
@@ -775,7 +815,7 @@ class ZfsAdapter:
             except OSError:
                 snapshot_dir_readable = False
 
-        if require_snapshot_dir:
+        if require_snapshot_dir and not self.settings.ssh_target:
             if self.settings.snapdir_required and snapdir == "disabled":
                 problems.append(
                     f"dataset {dataset!r} has snapdir=disabled; set snapdir=hidden "

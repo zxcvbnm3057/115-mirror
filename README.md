@@ -127,6 +127,8 @@ zfs diff -FH <old> <new>
 
 `zfs diff -FH` 解析保留原始字节并解码 libzfs 的 `\0040o`/`\xHH`/`\\` 转义，识别 `+ - M R`、`-F` 文件类型列和硬链接 `(+N)` 列。
 
+SSH 远程 `zfs` 传输（zfsbox）仅用于测试：必须显式设置 `NASB_ZFS_SSH_TEST=1`，否则 `ZfsAdapter` 在初始化时直接拒绝。生产路径不启用 SSH 隧道；生产使用本机 `/dev/zfs` 或受支持的真实挂载部署。
+
 `snapshot_mount_path()` 优先验证 `<mountpoint>/.zfs/snapshot/<name>`；`snapdir=disabled` 会报告部署故障。hold 失败视为固定失败；销毁前检查残留 hold，拒绝递归销毁。
 
 无 ZFS 的开发/测试环境使用 `MockZfsRunner`（CLI 语义完整，并会物化快照目录）：
@@ -202,11 +204,18 @@ nasbackup restore run --repo REPO_ID --snapshot SNAPSHOT_ID --target /restore/pa
 
 # ZFS 真机检查
 nasbackup zfs check --dataset tank/your_dataset
+
+# zfsbox SSH 代理真机命令测试（需 zfsbox 运行）
+NASB_ZFS_SSH_TEST=1 \
+ZFSBOX_SSH_TARGET=root@192.168.137.50 \
+ZFSBOX_SSH_KEY=/home/dsh/projects/115/.zfsbox/data/.zfsbox/state/linux-qemu/id_ed25519 \
+ZFSBOX_SSH_PORT=12023 ZFSBOX_DATASET=tank/data \
+python -m pytest tests/integration/test_zfsbox_remote.py -q -s
 ```
 
 开发测试会启动本地 `tests.fake115.Fake115Server`，实现 OAuth 轮换、目录 CRUD、秒传/签名挑战、PutObject/Multipart、Range 下载、故障注入、异步删除等；不会向真实 115 上传任何内容。
 
-边界条件逐项清单（含已测/未测/范围外）见 [docs/BOUNDARY_CASES.md](docs/BOUNDARY_CASES.md)，测试映射见 [docs/BOUNDARY_TEST_MATRIX.md](docs/BOUNDARY_TEST_MATRIX.md)。当前容器无 `/dev/zfs`、无 ZFS 内核模块且无 `CAP_SYS_MODULE`，真实 img 建池不可行；ZFS 层使用 MockZfsRunner，115 层使用真实账号验证。
+交付核对清单见 [DELIVERY_CHECKLIST.md](DELIVERY_CHECKLIST.md)；边界条件逐项清单（含已测/未测/范围外）见 [docs/BOUNDARY_CASES.md](docs/BOUNDARY_CASES.md)，测试映射见 [docs/BOUNDARY_TEST_MATRIX.md](docs/BOUNDARY_TEST_MATRIX.md)。当前容器无 `/dev/zfs`、无 ZFS 内核模块且无 `CAP_SYS_MODULE`，真实 img 建池不可行；ZFS 层使用 MockZfsRunner，115 层使用真实账号验证。
 
 ### 真机验证记录（本次开发环境）
 
@@ -260,21 +269,21 @@ docker compose up -d
 |---|---|---|
 | `NASB_WEB_PUBLISH_ADDR` | `127.0.0.1` | 宿主机发布地址；仅受信任管理网络改为 `0.0.0.0` |
 | `NASB_WEB_PORT` | `8787` | 容器/发布端口 |
-| `NASB_WEB_HOST` | `0.0.0.0` | 容器内监听地址 |
 | `NASB_WEB_SECURE_COOKIES` | `false` | HTTPS 反代后设为 `true` |
 | `NASB_WEB_TRUST_PROXY_HEADERS` | `false` | 仅在可信反代覆盖 `X-Forwarded-For` 时启用 |
+| `NASB_WEB_SESSION_COOKIE` | `nasb_session` | 会话 Cookie 名 |
 | `NASB_WEB_SESSION_TTL_SECONDS` | `43200` | 管理会话有效期 |
 | `NASB_WEB_LOGIN_MAX_ATTEMPTS` / `..._WINDOW_SECONDS` / `..._LOCKOUT_SECONDS` | `5` / `900` / `900` | 登录锁定策略 |
-| `NASB_WEB_SCHEDULER_ENABLED` | `true` | 内置 cron 调度器开关 |
-| `NASB_WEB_SCHEDULER_POLL_SECONDS` | `15` | 调度器轮询间隔 |
 | `NASB_WEB_MAX_REQUEST_BYTES` | `2097152` | Web 请求体上限 |
+
+容器内监听地址固定为 `0.0.0.0`，数据目录固定为 `/config/data`；Compose 只暴露 `./config` 与 `./data` 挂载。备份计划、资源、日志、115、告警、密钥等均可在 Web `/settings`/任务页配置。
 
 要点：
 
 - `privileged: true` + `/dev/zfs` 是 ZFS ioctl 的前提；源 Dataset 以只读方式挂载，恢复目标单独可写。
 - 容器内 `zfs` 用户态版本必须与 TrueNAS 宿主内核模块兼容；Dockerfile 安装 Debian 的 `zfsutils-linux`，生产环境应按宿主补丁版本构建/替换。启动时 `nasbackup zfs check` 会报告工具/设备/Dataset/snapdir 问题。
 - 管理端口只绑定受信任网络；在反向代理配置 TLS 后设置 `web.secure_cookies=true` 和 `web.trust_proxy_headers=true`。
-- `data/`、`config/` 必须持久化；恢复包/密钥应保存在 NAS 与 115 之外。
+- `data/` 必须持久化并挂载到 `/config/data`；`config/` 挂载到 `/config`。恢复包/密钥应保存在 NAS 与 115 之外。
 - 115 请求经过账号级 FIFO 队列；`115.api_min_interval_seconds`、`rate_limit_*` 控制请求节奏和指数退避。
 
 ## 本轮新增执行能力
@@ -302,7 +311,7 @@ docker compose up -d
 
 - 恢复文件级检查点/重启续跑：按当前设计只保留暂停/继续/取消；重启后从头处理未完成的文件。
 - KEK 轮换：按设计明确禁止；仓库密钥不可更改/清除，恢复包仅用于空白实例。
-- 真实 OpenZFS 宿主、NFSv4/创建时间真机验收、115 配额/回收站空间释放专项：按要求继续 Mock/代码级验收。
+- 真实 OpenZFS 宿主：zfsbox SSH 的 `version/GUID/snapshot/hold/diff` 已实机通过；完整备份文件读写链路仍未在 zfsbox 上跑通（rootless Docker 内无 CAP_SYS_ADMIN，无法挂载 zfsbox NFS，Python 容器看不到 guest 快照路径），需要宿主/Custom App 提供可读挂载后复测。NFSv4/创建时间、115 配额/回收站仍待真机。
 - 百万文件真实 NAS 扫描：仅完成 1M 路径的本地 SQLite/索引合成压测，未做真实 NAS/115 数据压测。
 - 历史版本修复：丢失对象只按“当前快照重新上传”处理，不尝试伪造历史版本；不完整历史快照可显式删除，后继快照重写为完整 BASE。
 

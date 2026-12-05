@@ -24,7 +24,7 @@
 
 ```text
 PYTHONPATH=. python -m pytest -q
-288 passed, 3 warnings in 101.18s
+290 passed, 1 skipped, 110.60s
 ```
 
 `ruff check app tests`：通过。
@@ -57,9 +57,11 @@ PYTHONPATH=. python -m pytest -q
 | tests/unit/test_acl_restore.py | 2 | ✅ |
 | tests/unit/test_recovery_pack.py | 4 | ✅ |
 | tests/integration/test_kill9_backup.py | 1 | ✅（SIGKILL） |
+| tests/integration/test_zfsbox_remote.py | 1 | ⏭ 常规跳过；ZFSBOX env 实测通过 |
+| tests/unit/test_zfs_ssh_gate.py | 2 | ✅ |
 | tests/unit/test_config_env.py | 1 | ✅ |
 | tests/unit/test_smtp_alerts.py | 1 | ✅ |
-| **合计** | **288** | **全部通过** |
+| **合计** | **290 + 1 skipped** | **全部通过** |
 
 ### 1.2 Mock ZFS + 真实 115
 
@@ -381,7 +383,7 @@ zpool create ... 512M img -> The ZFS modules are not loaded
 
 ## 10. 结论
 
-- 六个模块的主路径、关键边界和异常分支已实现，离线回归 **288 项全部通过**。
+- 六个模块的主路径、关键边界和异常分支已实现，离线回归 **290 项（另有 1 个需 ZFSBOX 环境的测试常规跳过）全部通过**。
 - Mock ZFS + **真实 115**：远端快照链路 2 项通过，备份/恢复执行器 3 项通过；测试数据已清理。
 - 真实 OpenZFS 宿主、真实断电、创建时间/NFSv4 真机、115 配额/回收站和真实 NAS 百万文件压测未覆盖；按用户确认继续 Mock/合成验收。
 - 生产上线前至少需要补齐第 9 节第 1、4、5、6 项的真实宿主/规模/部署测试。
@@ -499,7 +501,7 @@ tests/integration/test_mock_zfs_pipeline.py NASB_REAL_115=1: 2 passed in 111.18s
 | KEK 版本轮换 | 按设计禁止替换；密钥首次设置后不可更改/清除 | ⚪ 设计禁止 |
 | 定期 SQLite integrity/vacuum 自动任务 | 调度器按周期执行 integrity_check/checkpoint/按需 VACUUM | ✅ |
 | SMTP 通知 | 备份结果/错误告警通过可配置网关发送；密码密封；测试邮件 | ✅ 代码/fake SMTP |
-| 真实 OpenZFS/真实断电 | 用户确认继续 MockZFS；容器 SIGKILL 已测，宿主断电未测 | ⚪/❌ |
+| 真实 OpenZFS/真实断电 | zfsbox SSH `version/GUID/snapshot/hold/diff` 实测通过；完整文件链路受 rootless NFS 挂载限制，宿主断电未测 | ✅ 部分/❌ |
 
 ### 12.1 本轮测试
 
@@ -510,6 +512,21 @@ tests/integration/test_mock_zfs_pipeline.py NASB_REAL_115=1: 2 passed in 111.18s
 ```
 
 真实根目录清理确认无 `nasbackup-` 残留。
+
+### 12.4 zfsbox SSH 实机
+
+- zfsbox `ghcr.io/pirate/zfsbox:latest` 已启动，guest `tank/data` 创建快照。
+- `tests/integration/test_zfsbox_remote.py` 通过：`check_environment`、版本、GUID、真实快照、hold、`zfs diff` 变更路径。
+- 运行方式：
+  ```bash
+  NASB_ZFS_SSH_TEST=1 \
+  ZFSBOX_SSH_TARGET=root@192.168.137.50 \
+  ZFSBOX_SSH_KEY=/home/dsh/projects/115/.zfsbox/data/.zfsbox/state/linux-qemu/id_ed25519 \
+  ZFSBOX_SSH_PORT=12023 ZFSBOX_DATASET=tank/data \
+  python -m pytest tests/integration/test_zfsbox_remote.py -q -s
+  # 1 passed in 139.38s
+  ```
+- 完整备份文件扫描仍需要 Python 容器可读的 ZFS 快照路径；当前 rootless Docker 无 CAP_SYS_ADMIN，不能挂载 zfsbox NFS export，因此未在 zfsbox 上跑完整备份。
 
 ### 12.2 容器内真实 SIGKILL
 
