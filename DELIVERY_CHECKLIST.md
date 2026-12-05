@@ -17,12 +17,13 @@
 最近验证：
 
 ```text
-离线全量（新测试容器）：290 passed, 1 skipped, 126.02s
+离线全量（新测试容器）：290 passed, 1 skipped, 108.57s
 真实 115 备份/恢复：9 passed, 411.09s
 真实 115 远端索引链路：2 passed, 111.18s
 zfsbox 真实 ZFS 命令：1 passed, 139.38s
-新测试容器完整 pytest：290 passed, 1 skipped, 126.02s
+新测试容器完整 pytest：290 passed, 1 skipped, 108.57s
 新测试容器完整真实链路：ok=true；first_files=5, first_uploaded=4, second_uploaded=1, restore_files=5, retention_points=1, integrity_checked=8
+真实 Chromium UI：18 项页面/表单/下载/退出全部通过
 SMTP 真实网关：应用 AlertService 测试发送成功
 ```
 
@@ -41,6 +42,7 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 边界/测试矩阵 | ✅ | [docs/BOUNDARY_CASES.md](docs/BOUNDARY_CASES.md)、[docs/BOUNDARY_TEST_MATRIX.md](docs/BOUNDARY_TEST_MATRIX.md) |
 | zfsbox 测试说明 | ✅ | [zfs.md](zfs.md)、`tests/integration/test_zfsbox_remote.py` |
 | 完整主机 ZFS 测试 | ✅ | `scripts/full_zfs_delivery_test.py`；新测试容器挂载 `/data`、`/backup`、快照视图 |
+| 真实浏览器 UI 验收 | ✅ | `scripts/ui_browser_acceptance.py`；Chromium 逐页操作，含 token 导入/任务/快照/恢复/下载/退出 |
 | SMTP 配置/通知 | ✅ | Web `/settings`；`app/web/alerts.py` |
 
 ---
@@ -219,7 +221,7 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 10.4 | Snapshots 浏览/比较/旧侧下载/合并进度 | ✅ | 非相邻比较、下载 |
 | 10.5 | Restore 整份/单文件/目录/搜索/历史 | ✅ | 页面/任务 |
 | 10.6 | Storage 配额/对象/索引/GC | ✅/🟡 | 基本统计；孤立对象/耗尽预估未完整 |
-| 10.7 | Settings 115/密钥/资源/日志/保留/告警/打散合包 | ✅/🟡 | 大部分可 Web；支持直接导入外部 AccessToken + RefreshToken；数据库物理路径仅部署配置 |
+| 10.7 | Settings 115/密钥/资源/日志/保留/告警/打散合包 | ✅/🟡 | 大部分可 Web；支持直接导入外部 AccessToken + RefreshToken；真实浏览器验证 18 项 UI 操作 |
 | 10.8 | 单管理员/PBKDF2/会话/锁定/CSRF/审计 | ✅ | auth/audit 测试 |
 | 10.9 | Webhook/SMTP 告警 | ✅ | SMTP 真实发送成功；Webhook 代码/测试 |
 | 10.10 | 敏感操作二次确认/审计 | ✅ | 设置/退役/恢复/清理 |
@@ -375,6 +377,7 @@ Compose 不再向容器传应用环境变量。以下均在 Web `/settings` 配�
 - [ ] 真实 115 核心链路：通过（9 passed）
 - [ ] 真实 ZFS 命令级：通过（1 passed）
 - [x] 真实主机 ZFS + 真实 115 小规模完整链路：通过（新测试容器）
+- [x] 真实浏览器 UI（本机 ZFS + 真实 115）：通过
 - [ ] 真实 TrueNAS 生产部署/百万规模：**待执行**
 - [ ] 生产上线：**暂不签字，完成第 17 节 1–4 项后验收**
 

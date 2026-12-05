@@ -38,7 +38,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">修复 SQLite 并接续</button>
       </form>
     </div>
-    <p class="muted small">“立即备份/暂停/取消”调用备份执行引擎钩子；本构建未包含扫描与加密执行器。快照合并、GC、远端校验与索引修复可直接使用。</p>
+    <p class="muted small">“立即备份/暂停/取消”调用完整的扫描、加密、上传执行器；快照合并、GC、远端校验与索引修复同样可在本页操作。</p>
     <h3>定时与保留</h3>
     <form method="post" action="/tasks/{{ record.repo_id }}/settings" class="stack compact">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

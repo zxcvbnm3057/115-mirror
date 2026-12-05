@@ -14,8 +14,10 @@ generators in this module do that automatically.
 
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -37,6 +39,29 @@ from app.errors import (
 #: SQLite's default maximum is high on modern builds, but staying well below it
 #: keeps statements cache-friendly and avoids surprises on older builds.
 MAX_SQL_VARIABLES = 900
+
+# SQLite TEMP tables live on the shared connection; serialize logical-view
+# materialization/drop so a Web browse request cannot drop a table while a
+# restore worker is still reading it.
+_VIEW_LOCK = threading.RLock()
+
+
+def _serialized_view(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _VIEW_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _serialized_view_iter(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _VIEW_LOCK:
+            yield from fn(*args, **kwargs)
+
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -1231,6 +1256,7 @@ class IndexStore:
         sql += " ORDER BY p.relative_path"
         return sql, params
 
+    @_serialized_view_iter
     def view_entries(
         self,
         snapshot_id: str,
@@ -1261,6 +1287,7 @@ class IndexStore:
         finally:
             self.drop_view(table, conn=c)
 
+    @_serialized_view
     def view_get(
         self,
         snapshot_id: str,
@@ -1288,6 +1315,7 @@ class IndexStore:
             return None
         return ViewEntry(path=bytes(row["relative_path"]), version=_entry_version(row))
 
+    @_serialized_view
     def view_count(
         self, snapshot_id: str, *, conn: sqlite3.Connection | None = None
     ) -> int:
@@ -1301,6 +1329,7 @@ class IndexStore:
         finally:
             self.drop_view(table, conn=c)
 
+    @_serialized_view
     def search_view(
         self,
         snapshot_id: str,

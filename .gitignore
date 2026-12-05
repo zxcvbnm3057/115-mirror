@@ -18,3 +18,6 @@ token.yaml
 .env
 
 .zfsbox/
+
+config/config.ui-test.toml
+artifacts/

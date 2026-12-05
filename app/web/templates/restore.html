@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}恢复 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>恢复浏览</h1><p class="muted">浏览、搜索历史版本；明文下载需要加密/恢复模块提供解密器。</p></div></div>
+<div class="page-head"><div><h1>恢复浏览</h1><p class="muted">浏览、搜索历史版本；支持单文件流式解密下载。</p></div></div>
 <form method="get" action="/restore" class="panel inline-form">
   <label>仓库<select name="repo" data-autosubmit="1">
     <option value="">— 选择 —</option>
@@ -67,6 +67,6 @@
   </tbody></table></div>
 </section>
 {% endif %}
-<div class="flash warn">目录/整份恢复执行器属于恢复模块；本控制台提供元数据浏览、历史版本与（配置解密器后的）单文件浏览器下载。</div>
+<div class="muted small">目录/整份恢复使用同一恢复执行器；单文件浏览器下载由加密/恢复模块提供流式解密。</div>
 {% endif %}
 {% endblock %}

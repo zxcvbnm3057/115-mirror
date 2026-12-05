@@ -12,7 +12,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     fi \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates zfsutils-linux tini \
+        ca-certificates zfsutils-linux tini openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

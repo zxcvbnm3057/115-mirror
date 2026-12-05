@@ -216,6 +216,13 @@ python -m pytest tests/integration/test_zfsbox_remote.py -q -s
 docker exec nasbackup-test bash -lc 'cd /work && NASB_ZFS_SSH_TEST=1 PYTHONPATH=/work python scripts/full_zfs_delivery_test.py'
 ```
 
+真实 Chromium UI 验收：
+
+```bash
+docker exec nasbackup-test bash -lc 'cd /work && NASB_UI_PASSWORD=UiTest-123456 python scripts/ui_browser_acceptance.py'
+# 18 checks: login/pages/115 import/web settings/task/snapshot/restore search/download/logout
+```
+
 测试容器挂载：
 
 ```text

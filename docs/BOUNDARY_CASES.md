@@ -24,7 +24,7 @@
 
 ```text
 PYTHONPATH=. python -m pytest -q
-290 passed, 1 skipped, 126.02s
+290 passed, 1 skipped, 108.57s
 ```
 
 `ruff check app tests`：通过。
@@ -537,6 +537,8 @@ dataset_guid=2416960577294659302
 ```
 
 覆盖：真实宿主 ZFS 快照、真实 115 上传、空文件/目录/符号链接、增量、恢复、保留合并、远端完整性检查。
+
+真实 Chromium UI 另验证 18 项：登录、全部导航页、115 token 导入、Web 安全设置、任务页、快照浏览、恢复搜索、单文件下载、退出；并在 UI 中完成真实任务创建、备份、整份恢复。
 
 ### 12.4 zfsbox SSH 实机
 
