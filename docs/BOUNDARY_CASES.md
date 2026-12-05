@@ -24,7 +24,7 @@
 
 ```text
 PYTHONPATH=. python -m pytest -q
-290 passed, 1 skipped, 115.46s
+290 passed, 1 skipped, 126.02s
 ```
 
 `ruff check app tests`：通过。
@@ -512,6 +512,31 @@ tests/integration/test_mock_zfs_pipeline.py NASB_REAL_115=1: 2 passed in 111.18s
 ```
 
 真实根目录清理确认无 `nasbackup-` 残留。
+
+### 12.5 真实主机 ZFS + 真实 115 完整链路
+
+新测试容器挂载：
+
+```text
+/srv/dockerpool/data  -> /data
+/srv/dockerpool/backup -> /backup
+/srv/dockerpool/data/.zfs/snapshot -> /snapview/.zfs/snapshot (rslave)
+```
+
+运行 `scripts/full_zfs_delivery_test.py` 通过：
+
+```text
+generation=1
+first_files=5, first_uploaded=4
+second_uploaded=1
+restore_files=5
+retention_points=1
+integrity_checked=8
+zfs_version=zfs-2.2.2-0ubuntu9.5
+dataset_guid=2416960577294659302
+```
+
+覆盖：真实宿主 ZFS 快照、真实 115 上传、空文件/目录/符号链接、增量、恢复、保留合并、远端完整性检查。
 
 ### 12.4 zfsbox SSH 实机
 

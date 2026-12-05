@@ -79,6 +79,10 @@ class SnapshotScanner:
                 continue
             for entry in entries:
                 path = relative + b"/" + entry.name
+                if entry.name == b".zfs":
+                    # ZFS control/snapshot directory is not user data.
+                    self.skipped_special.append(path)
+                    continue
                 try:
                     st = os.lstat(entry.path)
                 except OSError as exc:

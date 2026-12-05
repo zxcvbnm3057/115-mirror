@@ -211,6 +211,21 @@ ZFSBOX_SSH_TARGET=root@192.168.137.50 \
 ZFSBOX_SSH_KEY=/home/dsh/projects/115/.zfsbox/data/.zfsbox/state/linux-qemu/id_ed25519 \
 ZFSBOX_SSH_PORT=12023 ZFSBOX_DATASET=tank/data \
 python -m pytest tests/integration/test_zfsbox_remote.py -q -s
+
+# 新测试容器内完整真实 host ZFS + 真实 115 + 恢复链路
+docker exec nasbackup-test bash -lc 'cd /work && NASB_ZFS_SSH_TEST=1 PYTHONPATH=/work python scripts/full_zfs_delivery_test.py'
+```
+
+测试容器挂载：
+
+```text
+/work                 -> 项目源码/token/测试
+/srv/dockerpool/data  -> /data
+/srv/dockerpool/backup -> /backup
+/srv/dockerpool/data/.zfs/snapshot -> /snapview/.zfs/snapshot (rslave)
+```
+
+完整本机 ZFS 结果：`first_files=5`、`first_uploaded=4`、`second_uploaded=1`、`restore_files=5`、`retention_points=1`、`integrity_checked=8`、`zfs-2.2.2`。
 ```
 
 开发测试会启动本地 `tests.fake115.Fake115Server`，实现 OAuth 轮换、目录 CRUD、秒传/签名挑战、PutObject/Multipart、Range 下载、故障注入、异步删除等；不会向真实 115 上传任何内容。

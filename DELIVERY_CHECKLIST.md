@@ -17,10 +17,12 @@
 最近验证：
 
 ```text
-离线全量：290 passed, 1 skipped, 115.46s
+离线全量（新测试容器）：290 passed, 1 skipped, 126.02s
 真实 115 备份/恢复：9 passed, 411.09s
 真实 115 远端索引链路：2 passed, 111.18s
 zfsbox 真实 ZFS 命令：1 passed, 139.38s
+新测试容器完整 pytest：290 passed, 1 skipped, 126.02s
+新测试容器完整真实链路：ok=true；first_files=5, first_uploaded=4, second_uploaded=1, restore_files=5, retention_points=1, integrity_checked=8
 SMTP 真实网关：应用 AlertService 测试发送成功
 ```
 
@@ -34,10 +36,11 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 单元/集成测试 | ✅ | `tests/`，290 passed |
 | Dockerfile | ✅ | [Dockerfile](Dockerfile)；`docker build -t nasbackup:delivery .` 成功 |
 | Docker Compose | ✅ | [docker-compose.yml](docker-compose.yml)，`docker compose config` 通过 |
-| 部署环境变量 | ✅ | [.env.example](.env.example)，仅 Web 访问参数 |
+| 部署环境变量 | ✅ | [.env.example](.env.example)，仅发布地址/端口两项 |
 | 配置示例 | ✅ | [config/config.example.toml](config/config.example.toml) |
 | 边界/测试矩阵 | ✅ | [docs/BOUNDARY_CASES.md](docs/BOUNDARY_CASES.md)、[docs/BOUNDARY_TEST_MATRIX.md](docs/BOUNDARY_TEST_MATRIX.md) |
 | zfsbox 测试说明 | ✅ | [zfs.md](zfs.md)、`tests/integration/test_zfsbox_remote.py` |
+| 完整主机 ZFS 测试 | ✅ | `scripts/full_zfs_delivery_test.py`；新测试容器挂载 `/data`、`/backup`、快照视图 |
 | SMTP 配置/通知 | ✅ | Web `/settings`；`app/web/alerts.py` |
 
 ---
@@ -292,7 +295,7 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 15.2 | 零字节/记录/签名/超限 | ✅/🟡 | 记录/零字节；5GiB/账号上限未真机 |
 | 15.3 | 上传/清单/索引/DB 中断只一个提交 | ✅ | SIGKILL/故障注入 |
 | 15.4 | 保留 N=3→1、合包 GC | ✅ | retention/GC 测试 |
-| 15.5 | TrueNAS 大/小文件耗时/内存 | ❌ | 只有 1M 合成索引；真实 NAS 未测 |
+| 15.5 | TrueNAS 大/小文件耗时/内存 | 🟡 | 新测试容器完整真实 ZFS/115 小规模链路已通过；百万真实文件/内存峰值未测 |
 | 15.6 | 队列上限阻塞/取消/秒传一次校验 | ✅ | 队列/上传测试 |
 | 15.7 | 备份重启旧队列放弃/差异失败全量 | ✅ | SIGKILL/全量 fallback |
 | 15.8 | 上限 3、调到 1、完整恢复 | ✅ | retention 测试 |
@@ -371,6 +374,7 @@ Compose 不再向容器传应用环境变量。以下均在 Web `/settings` 配�
 - [ ] 代码/文档交付：通过（290 passed, 1 skipped）
 - [ ] 真实 115 核心链路：通过（9 passed）
 - [ ] 真实 ZFS 命令级：通过（1 passed）
-- [ ] 真实 TrueNAS 完整部署/文件链路：**未通过（待执行）**
+- [x] 真实主机 ZFS + 真实 115 小规模完整链路：通过（新测试容器）
+- [ ] 真实 TrueNAS 生产部署/百万规模：**待执行**
 - [ ] 生产上线：**暂不签字，完成第 17 节 1–4 项后验收**
 
