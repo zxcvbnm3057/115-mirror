@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}设置 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>设置</h1><p class="muted">敏感操作为二次确认并写入独立审计日志。</p></div></div>
+<div class="two-col">
+<section class="panel">
+  <h2>115 Open API</h2>
+  {% if tokens %}
+    <p>凭证状态：<strong>{{ '需要重新授权' if tokens.auth_required else '已授权' }}</strong><br>
+    <span class="muted small">过期时间 {{ tokens.expires_at | dtformat(ns=False) }} · 错误 {{ tokens.last_error or '无' }}</span></p>
+  {% else %}<p class="muted">尚未授权。</p>{% endif %}
+  <form method="post" action="/settings/115" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>AppID<input name="app_id" value="{{ masked['115'].app_id }}" required></label>
+    <label>AppSecret（留空保持不变）<input name="app_secret" type="password" placeholder="{{ '已配置，留空不修改' if masked['115'].app_secret_configured else '未配置' }}"></label>
+    <label>回调 URI<input name="redirect_uri" value="{{ masked['115'].redirect_uri }}"></label>
+    <button class="primary" type="submit">保存凭据</button>
+  </form>
+  <div class="button-row">
+    <a class="button" href="/settings/115/authorize">重新授权</a>
+    <form method="post" action="/settings/115/refresh" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit">强制刷新 token</button></form>
+  </div>
+  <p class="muted small">AppSecret 仅在后端使用。刷新串行执行并遵守 60 秒频率限制；终止错误会进入等待重新授权，不会无效轮询。</p>
+</section>
+
+<section class="panel">
+  <h2>管理员账户</h2>
+  <dl class="kv"><dt>用户名</dt><dd>{{ admin }}</dd><dt>活动会话</dt><dd>{{ sessions }}</dd><dt>单账户</dt><dd>仅允许一个管理员</dd></dl>
+  <form method="post" action="/settings/password" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>当前密码<input type="password" name="current_password" required></label>
+    <label>新密码<input type="password" name="new_password" minlength="8" required></label>
+    <label>确认新密码<input type="password" name="confirm_password" minlength="8" required></label>
+    <button class="primary" type="submit">修改密码（注销全部会话）</button>
+  </form>
+</section>
+</div>
+
+<section class="panel">
+  <h2>仓库加密密钥</h2>
+  <p class="muted small">用于 AES-256-GCM 封装目录索引。未配置时索引明文存储（仅建议开发测试）。密钥丢失将无法读取已加密目录索引。</p>
+  <div class="two-col">
+    <form method="post" action="/settings/recovery/export" class="stack compact" data-confirm="恢复包包含仓库密钥，请保存在 NAS 与 115 之外；继续？">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <h3>导出恢复包</h3>
+      <label>仓库<select name="repo">{% for item in repos %}<option value="{{ item.repo_id }}">{{ item.name }} ({{ item.repo_id }})</option>{% endfor %}</select></label>
+      <label>口令（至少 12 位，独立保管）<input type="password" name="passphrase" minlength="12" required></label>
+      <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认导出</label>
+      <button class="primary" type="submit">下载 Argon2id 恢复包</button>
+    </form>
+    <form method="post" action="/settings/recovery/import" enctype="multipart/form-data" class="stack compact" data-confirm="导入会替换当前仓库主密钥；确认继续？">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <h3>导入恢复包</h3>
+      <label>仓库<select name="repo">{% for item in repos %}<option value="{{ item.repo_id }}">{{ item.name }} ({{ item.repo_id }})</option>{% endfor %}</select></label>
+      <label>恢复包文件<input type="file" name="file" accept=".nbkey,application/octet-stream" required></label>
+      <label>口令<input type="password" name="passphrase" minlength="12" required></label>
+      <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认导入</label>
+      <button class="primary" type="submit">导入并解锁</button>
+    </form>
+  </div>
+  <form method="post" action="/settings/repo-key" class="stack compact" data-confirm="更改仓库密钥会使既有加密目录索引不可读；确认继续？">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>32 字节密钥（仅首次设置；设置后不可更改/清除）<input name="repo_key_hex" placeholder="{{ '已配置（不可更改）' if repo_key_configured else '未配置' }}"></label>
+    <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认首次设置仓库密钥</label>
+    <button class="primary" type="submit">保存密钥</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>手动全仓库对账</h2>
+  <p class="muted small">服务启动后或异常停机恢复时使用：逐个仓库放弃旧任务、核对已发布目录索引并完成本地切库。需要 115 可用；结果写入任务进度与告警。</p>
+  <form method="post" action="/settings/reconcile-all" class="stack compact" data-confirm="将对所有仓库执行未决提交对账；确认继续？">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认执行全仓库对账</label>
+    <button class="primary" type="submit">开始对账</button>
+  </form>
+  {% if reconcile_job %}<p class="muted small">最近任务：{{ reconcile_job.status }} · {{ reconcile_job.message }}</p>{% endif %}
+</section>
+
+<div class="two-col">
+<section class="panel">
+  <h2>资源与日志</h2>
+  <form method="post" action="/settings/runtime" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>缓冲块字节<input type="number" min="1024" name="buffer_bytes" value="{{ runtime_settings.resources.buffer_bytes }}"></label>
+    <label>上传队列上限<input type="number" min="1" name="upload_queue_max_items" value="{{ runtime_settings.resources.upload_queue_max_items }}"></label>
+    <label>下载并发<input type="number" min="1" name="download_concurrency" value="{{ runtime_settings.resources.download_concurrency }}"></label>
+    <label>单任务内存预算（字节）<input type="number" min="1048576" name="task_memory_limit_bytes" value="{{ runtime_settings.resources.task_memory_limit_bytes }}"></label>
+    <div class="grid2">
+      <label>全量 Hash 周期（天）<input type="number" min="1" name="hash_interval_days" value="{{ runtime_settings.resources.hash_interval_days }}"></label>
+      <label>DB 校验周期（天）<input type="number" min="1" name="db_integrity_interval_days" value="{{ runtime_settings.resources.db_integrity_interval_days }}"></label>
+    </div>
+    <label>日志级别<select name="log_level">{% for level in ['DEBUG','INFO','WARNING','ERROR','CRITICAL'] %}<option value="{{ level }}" {% if runtime_settings.logging.level == level %}selected{% endif %}>{{ level }}</option>{% endfor %}</select></label>
+    <button class="primary" type="submit">保存运行参数</button>
+  </form>
+</section>
+<section class="panel">
+  <h2>默认保留策略</h2>
+  <form method="post" action="/settings/retention" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>默认远端恢复点上限（空 = 全部）<input name="max_remote_snapshots" value="{{ masked.retention.max_remote_snapshots if masked.retention.max_remote_snapshots is defined and masked.retention.max_remote_snapshots is not none else '' }}"></label>
+    <label>回退窗口（秒）<input type="number" name="rollback_window_seconds" value="{{ masked.retention.rollback_window_seconds if masked.retention.rollback_window_seconds is defined else settings.retention.rollback_window_seconds }}"></label>
+    <label>GC 隔离期（秒）<input type="number" name="gc_isolation_seconds" value="{{ masked.retention.gc_isolation_seconds if masked.retention.gc_isolation_seconds is defined else settings.retention.gc_isolation_seconds }}"></label>
+    <button class="primary" type="submit">保存默认策略</button>
+  </form>
+</section>
+<section class="panel">
+  <h2>告警 Webhook</h2>
+  <form method="post" action="/settings/alerts" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>HTTPS Webhook URL<input name="webhook_url" value="{{ masked.alerts.webhook_url }}"></label>
+    <button class="primary" type="submit">保存告警端点</button>
+  </form>
+  <h3>SMTP 通知网关</h3>
+  <form method="post" action="/settings/smtp" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="check"><input type="checkbox" name="smtp_enabled" value="yes" {% if masked.alerts.smtp_enabled %}checked{% endif %}> 启用 SMTP 备份结果/告警通知</label>
+    <div class="grid2">
+      <label>SMTP 主机<input name="smtp_host" value="{{ masked.alerts.smtp_host }}" placeholder="smtp.example.lan"></label>
+      <label>端口<input type="number" name="smtp_port" min="1" max="65535" value="{{ masked.alerts.smtp_port }}"></label>
+    </div>
+    <div class="grid2">
+      <label>安全方式<select name="smtp_security">{% for mode in ['starttls','ssl','none'] %}<option value="{{ mode }}" {% if masked.alerts.smtp_security == mode %}selected{% endif %}>{{ mode }}</option>{% endfor %}</select></label>
+      <label>超时（秒）<input type="number" step="0.5" min="0.5" name="smtp_timeout_seconds" value="{{ masked.alerts.smtp_timeout_seconds }}"></label>
+    </div>
+    <div class="grid2">
+      <label>用户名<input name="smtp_username" value="{{ masked.alerts.smtp_username }}"></label>
+      <label>密码（留空保持不变）<input type="password" name="smtp_password" placeholder="{{ '已配置，留空不修改' if masked.alerts.smtp_password_configured else '未配置' }}"></label>
+    </div>
+    <div class="grid2">
+      <label>发件人<input name="smtp_from" value="{{ masked.alerts.smtp_from }}" placeholder="nasbackup@example.lan"></label>
+      <label>收件人（逗号分隔）<input name="smtp_to" value="{{ masked.alerts.smtp_to }}" placeholder="admin@example.lan"></label>
+    </div>
+    <label>主题前缀<input name="smtp_subject_prefix" value="{{ masked.alerts.smtp_subject_prefix }}"></label>
+    <button class="primary" type="submit">保存 SMTP 设置</button>
+  </form>
+  <form method="post" action="/settings/smtp/test" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">发送测试邮件</button></form>
+  <p class="muted small">备份完成、失败、BLOCKED、WAIT_AUTH、GC/历史清理异常都会通过该网关发送；密码使用本地 0600 Secret 密封保存。</p>
+
+  <h3>运行配置（只读）</h3>
+  <dl class="kv small">
+    <dt>数据目录</dt><dd><code>{{ settings.paths.data_dir }}</code></dd>
+    <dt>数据库目录</dt><dd><code>{{ settings.paths.database_dir }}</code></dd>
+    <dt>日志级别</dt><dd>{{ settings.logging.level }}</dd>
+    <dt>ZFS Dataset</dt><dd><code>{{ settings.zfs.dataset or '-' }}</code></dd>
+    <dt>上传队列上限</dt><dd>{{ settings.resources.upload_queue_max_items }}</dd>
+    <dt>全量 Hash 周期</dt><dd>{{ settings.resources.hash_interval_days }} 天</dd>
+    <dt>凭证文件</dt><dd><code>{{ settings.cloud115.token_file }}</code></dd>
+  </dl>
+</section>
+</div>
+{% endblock %}

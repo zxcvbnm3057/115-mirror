@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}运行状态 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>运行状态</h1><p class="muted">维护任务进度由服务端内存登记；页面每 2 秒刷新。</p></div></div>
+<section class="panel" data-running-poll="1">
+  <div class="table-wrap"><table>
+    <thead><tr><th>任务</th><th>仓库</th><th>类型</th><th>阶段</th><th>状态</th><th>进度</th><th>信息 / 错误</th><th>开始</th></tr></thead>
+    <tbody id="running-body">
+    {% for job in jobs %}
+      <tr>
+        <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ job.kind }}</td><td>{{ job.phase }}</td>
+        <td><span class="badge {{ job.status | lower }}">{{ job.status }}</span></td>
+        <td>{% if job.total %}{{ job.done }} / {{ job.total }}{% else %}{{ job.done }}{% endif %}</td>
+        <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="muted small" id="running-empty">{% if not jobs %}当前没有任务记录。{% endif %}</p>
+</section>
+{% endblock %}

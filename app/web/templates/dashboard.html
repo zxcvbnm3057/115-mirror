@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Dashboard</h1>
+    <p class="muted">备份源、恢复点、远端对象与运行状态总览。</p>
+  </div>
+  <a class="button" href="/tasks/new">＋ 新建备份任务</a>
+</div>
+
+<section class="stat-grid">
+  <div class="stat"><span>备份源 / 任务</span><strong>{{ totals.repos }}</strong></div>
+  <div class="stat"><span>逻辑快照</span><strong>{{ totals.snapshots }}</strong></div>
+  <div class="stat"><span>远端对象</span><strong>{{ totals.objects }}</strong></div>
+  <div class="stat"><span>加密数据总量</span><strong>{{ totals.bytes | sizeformat }}</strong></div>
+  <div class="stat"><span>本地索引大小</span><strong>{{ totals.index_bytes | sizeformat }}</strong></div>
+  <div class="stat"><span>待处理 GC</span><strong>{{ totals.pending_gc }}</strong></div>
+  <div class="stat"><span>最近备份</span><strong class="smaller">{{ latest[0] | dtformat if latest else '-' }}</strong></div>
+  <div class="stat"><span>最近状态</span><strong class="smaller">{{ latest[2] if latest and latest[2] else '-' }}</strong></div>
+</section>
+
+<div class="two-col">
+  <section class="panel">
+    <h2>115 账号容量</h2>
+    {% if quota %}
+      <dl class="kv">
+        <dt>账号</dt><dd>{{ quota.user_name or quota.user_id }}</dd>
+        <dt>VIP</dt><dd>{{ quota.vip_level or '-' }}</dd>
+        <dt>总空间</dt><dd>{{ quota.total_bytes | sizeformat }}</dd>
+        <dt>已使用</dt><dd>{{ quota.used_bytes | sizeformat }}</dd>
+        <dt>剩余</dt><dd>{{ quota.remain_bytes | sizeformat }}</dd>
+      </dl>
+    {% else %}
+      <p class="muted">未配置或未授权 115；请到 <a href="/settings">设置</a> 完成 OAuth。</p>
+    {% endif %}
+  </section>
+  <section class="panel">
+    <h2>正在运行 <a class="small" href="/running">全部 →</a></h2>
+    {% if active_jobs %}
+      <ul class="joblist">
+        {% for job in active_jobs %}
+          <li><span class="badge">{{ job.kind }}</span> {{ job.repo_id }} · {{ job.phase }}
+            <small class="muted">{{ job.message }}</small></li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="muted">当前没有运行中的维护任务。</p>
+    {% endif %}
+    <p class="muted small">快照合并、GC 与远端校验已接入；备份扫描/加密执行器属于独立模块。</p>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>备份仓库</h2>
+  {% if cards %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>任务</th><th>Dataset</th><th>状态</th><th>逻辑快照</th><th>远端代次</th><th>对象 / 字节</th><th>最近结果</th><th></th></tr></thead>
+    <tbody>
+    {% for card in cards %}
+      <tr>
+        <td><a href="/tasks/{{ card.record.repo_id }}">{{ card.record.name }}</a><br><code class="tiny">{{ card.record.repo_id }}</code></td>
+        <td><code>{{ card.record.dataset }}</code>{% if card.record.source_subdir %}<br><small class="muted">/{{ card.record.source_subdir }}</small>{% endif %}</td>
+        <td><span class="badge {{ card.record.status | lower }}">{{ card.record.status }}</span></td>
+        <td>{{ card.snapshots }}</td>
+        <td>{{ card.generation if card.generation is not none else '-' }}</td>
+        <td>{{ card.objects }} / {{ card.bytes | sizeformat }}</td>
+        <td>{{ card.record.last_status or '-' }}<br><small class="muted">{{ card.record.last_backup_at_ns | dtformat if card.record.last_backup_at_ns else '' }}</small></td>
+        <td>{% if card.error %}<span class="error-text" title="{{ card.error }}">错误</span>{% else %}<a href="/snapshots?repo={{ card.record.repo_id }}">快照</a>{% endif %}</td>
+      </tr>
+      {% if card.error %}<tr><td colspan="8" class="error-text small">{{ card.error }}</td></tr>{% endif %}
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="muted">还没有备份任务。创建任务会把一个 ZFS Dataset 绑定到独立仓库与 115 根目录。</p>
+  {% endif %}
+</section>
+{% endblock %}

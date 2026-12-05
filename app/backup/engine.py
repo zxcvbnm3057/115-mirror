@@ -1,0 +1,948 @@
+"""Executable backup engine: snapshot -> scan -> encrypt -> upload -> commit.
+
+This executor uses ``zfs diff`` file candidates when the previous task snapshot
+is still available, and falls back to a complete snapshot traversal for first
+runs, directory/rename/hardlink events, diff failures and the configured full
+hash interval.  Content is reused by plaintext SHA1/BLAKE3; only changed
+non-empty files are encrypted/uploaded.  The formal SQLite index is replaced
+only after the remote catalog is verified (candidate copy + atomic switch), so
+a failed backup cannot corrupt the previous index.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import queue
+import secrets
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource
+from app.backup.scanner import ScanReport, SnapshotScanner
+from app.config import Settings
+from app.crypto.file import (
+    EncryptedFileSource,
+    FileHeader,
+    source_identity,
+)
+from app.database.index import (
+    ContentSegment,
+    EntryVersion,
+    FileContent,
+    IndexStore,
+    ObjectRecord,
+    SnapshotRecord,
+)
+from app.database.ledger import LedgerStore, TaskRecord
+from app.database.manager import Database
+from app.database.schema import TaskStatus
+from app.errors import AppError, IntegrityError, RateLimitedError, ValidationError
+from app.hasher import Fingerprinter
+from app.snapshot.catalog import CatalogCodec
+from app.snapshot.layout import RemoteLayout, object_name
+from app.snapshot.remote import RemoteSnapshotService
+from app.snapshot.zfs import ZfsAdapter, ZfsDiffType, snapshot_name
+from app.utils.atomic import FileLock
+from app.utils.time import utc_now_ns
+
+logger = logging.getLogger(__name__)
+
+ProgressSink = Callable[[str, int, int, str], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingMember:
+    content_id: str
+    path: bytes
+    header: bytes
+    cipher_size: int
+    plaintext_size: int
+    plaintext_sha1: str
+    plaintext_blake3: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackupOutcome:
+    task_id: str
+    snapshot_id: str
+    generation: int
+    files: int
+    uploaded_objects: int
+    reused_contents: int
+    bytes_uploaded: int
+    scan: ScanReport
+
+
+class BackupExecutor:
+    def __init__(
+        self,
+        *,
+        repo_id: str,
+        dataset: str,
+        source_subdir: str,
+        database: Database,
+        index: IndexStore,
+        ledger: LedgerStore,
+        layout: RemoteLayout,
+        storage: Any,
+        zfs: ZfsAdapter,
+        settings: Settings,
+        repo_key: bytes | None,
+        work_dir: str | Path,
+        progress: ProgressSink | None = None,
+        cancel_event: Any = None,
+        fault_hook: Callable[[str], None] | None = None,
+        full_hash_interval_days: int = 30,
+        pause_event: Any = None,
+        expected_dataset_guid: str | None = None,
+    ) -> None:
+        self.repo_id = repo_id
+        self.dataset = dataset
+        self.source_subdir = source_subdir
+        self.database = database
+        self.index = index
+        self.ledger = ledger
+        self.layout = layout
+        self.storage = storage
+        self.zfs = zfs
+        self.settings = settings
+        self.repo_key = repo_key
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.progress = progress
+        self.cancel_event = cancel_event
+        self.fault_hook = fault_hook
+        self.full_hash_interval_days = max(0, int(full_hash_interval_days))
+        self._used_full_scan = False
+        self.pause_event = pause_event
+        self.expected_dataset_guid = expected_dataset_guid
+        self.uploaded_objects = 0
+        self.reused_contents = 0
+        self.bytes_uploaded = 0
+        self.files = 0
+        self._uploaded_remote: list[tuple[str, str]] = []
+        self.split_enabled = bool(
+            ledger.get_config("split_enabled", settings.resources.split_enabled)
+        )
+        self.pack_enabled = bool(
+            ledger.get_config(
+                "pack_small_files_enabled",
+                settings.resources.pack_small_files_enabled,
+            )
+        )
+        self.logical_block_max = int(
+            ledger.get_config(
+                "logical_block_max_bytes",
+                settings.resources.logical_block_max_bytes,
+            )
+        )
+        self.small_file_max = int(
+            ledger.get_config(
+                "small_file_max_bytes",
+                settings.resources.small_file_max_bytes,
+            )
+        )
+        if self.logical_block_max <= BLOCK_HEADER_SIZE:
+            raise ValidationError("logical_block_max_bytes is too small")
+        self._pending: list[_PendingMember] = []
+        self._pending_bytes = 0
+        self._faulted_objects: set[str] = set()
+        self._upload_queue: queue.Queue[Any] | None = None
+        self._upload_thread: threading.Thread | None = None
+        self._upload_error: BaseException | None = None
+        self._upload_results: list[Any] = []
+        self._open_sources: list[Any] = []
+        with contextlib.suppress(Exception):
+            self._faulted_objects = {
+                fault.object_id for fault in ledger.active_faults()
+            }
+        self.current_snapshot_root: bytes | None = None
+
+    # ------------------------------------------------------------------ utils
+    def _report(
+        self, phase: str, done: int = 0, total: int = 0, message: str = ""
+    ) -> None:
+        if self.progress is not None:
+            self.progress(phase, done, total, message)
+
+    def _update_task(self, task_id: str, **fields: Any) -> None:
+        self.ledger.update_task(task_id, **fields)
+
+    # -------------------------------------------------------------------- run
+    def run(self) -> BackupOutcome:
+        with FileLock(self.work_dir / f"{self.repo_id}.backup.lock", timeout=0):
+            self.ledger.interrupt_running_tasks()
+            self._recover_remote_commits()
+            return self._run_locked()
+
+    def _recover_remote_commits(self) -> None:
+        with contextlib.suppress(Exception):
+            recovery = RemoteSnapshotService(
+                repo_id=self.repo_id,
+                storage=self.storage,
+                ledger=self.ledger,
+                index=self.index,
+                layout=self.layout,
+                work_dir=self.work_dir,
+                retention=self.settings.retention,
+                codec=CatalogCodec(
+                    self.repo_key, allow_plaintext=self.repo_key is None
+                ),
+            ).recover_commits()
+            if recovery.get("problems"):
+                logger.warning(
+                    "remote commit recovery reported problems: %s",
+                    recovery["problems"],
+                )
+
+    def _run_locked(self) -> BackupOutcome:
+        task_id = uuid.uuid4().hex[:16]
+        started = utc_now_ns()
+        self.ledger.create_task(
+            TaskRecord(
+                task_id=task_id,
+                task_type="BACKUP",
+                phase="PINNING",
+                status=TaskStatus.RUNNING,
+                started_at_ns=started,
+            )
+        )
+        snapshot = None
+        candidate_path: Path | None = None
+        candidate_db: Database | None = None
+        published = False
+        publish_started = False
+        try:
+            self._report("PINNING", message="checking ZFS and creating snapshot")
+            environment = self.zfs.check_environment()
+            if not environment.ok:
+                raise AppError(
+                    "ZFS is not ready: " + "; ".join(environment.problems)
+                )
+            if self.expected_dataset_guid:
+                actual_guid = self.zfs.dataset_guid()
+                if actual_guid != self.expected_dataset_guid:
+                    raise AppError(
+                        "source dataset GUID no longer matches this repository"
+                    )
+            name = snapshot_name(self.settings.zfs.snapshot_prefix, task_id)
+            snapshot = self.zfs.create_and_hold(name)
+            self._update_task(
+                task_id,
+                phase="SCANNING",
+                source_snapshot_guid=snapshot.guid,
+            )
+            root = self.zfs.snapshot_mount_path(
+                snapshot.name,
+                subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
+            )
+            self._report("SCANNING", message=f"scanning {root}")
+            self.current_snapshot_root = os.fsencode(root)
+
+            candidate_path = self.database.path.parent / (
+                f".candidate-{task_id}.db"
+            )
+            self.database.backup_to(candidate_path)
+            candidate_db = Database(candidate_path)
+            candidate_index = IndexStore(candidate_db, self.repo_id)
+            previous = candidate_index.latest_snapshot()
+            old_view = (
+                {entry.path: entry.version for entry in candidate_index.view_entries(previous.snapshot_id)}
+                if previous is not None
+                else {}
+            )
+            candidate_index.refresh_files()
+            self._start_uploader()
+            scanner = SnapshotScanner(root)
+            incremental = (
+                self._incremental_candidates(
+                    previous, snapshot, root, old_view, candidate_index
+                )
+                if previous is not None
+                else None
+            )
+            diff_deletions: set[bytes] | None = None
+            if incremental is None:
+                self._used_full_scan = True
+                scan_iterator = scanner.scan()
+                self._report("SCANNING", message=f"full scan of {root}")
+            else:
+                candidates, diff_deletions = incremental
+                scan_iterator = scanner.scan_paths(candidates)
+                self._report(
+                    "SCANNING",
+                    message=f"incremental scan: {len(candidates)} candidates",
+                )
+            snapshot_id = uuid.uuid4().hex
+            commit_order = (previous.commit_order + 1) if previous else 1
+            snapshot_type = "INCREMENTAL" if previous else "BASE"
+            versions: list[EntryVersion] = []
+            entries: list[tuple[bytes, str, str | None]] = []
+            seen_paths: set[bytes] = set()
+            entry_count = 0
+            self._update_task(task_id, phase="PROCESSING")
+            # Streaming scan/processing: only the previous path->version map
+            # and the pending delta are held, not the full scanned tree.
+            for number, item in enumerate(scan_iterator, start=1):
+                self._wait_if_paused()
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise AppError("backup cancelled")
+                entry_count = number
+                self.files += 1 if item.entry_type == "FILE" else 0
+                seen_paths.add(item.path)
+                old = old_view.get(item.path)
+                content_id = self._content_for_entry(
+                    candidate_index, item, old
+                )
+                version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
+                version = EntryVersion(
+                    entry_version_id=version_id,
+                    path_id=candidate_index.get_or_create_path(item.path),
+                    entry_type=item.entry_type,
+                    content_id=content_id,
+                    link_target=item.link_target,
+                    mode=item.mode,
+                    uid=item.uid,
+                    gid=item.gid,
+                    acl_type=item.acl_type,
+                    acl_blob=item.acl_blob,
+                    birthtime_ns=item.birthtime_ns,
+                    mtime_ns=item.mtime_ns,
+                    ctime_ns=item.ctime_ns,
+                    inode=item.inode,
+                    nlink=item.nlink,
+                )
+                unchanged = old is not None and _same_entry(old, version)
+                if not unchanged:
+                    versions.append(version)
+                    entries.append((item.path, "UPSERT", version_id))
+                if number % 200 == 0:
+                    self._report(
+                        "PROCESSING",
+                        done=number,
+                        total=0,
+                        message=f"{number} entries",
+                    )
+            if scanner.errors:
+                raise AppError(
+                    "snapshot scan was incomplete: " + "; ".join(scanner.errors[:5])
+                )
+            self._report(
+                "SCANNING",
+                done=entry_count,
+                total=entry_count,
+                message=f"{entry_count} entries",
+            )
+            if entry_count == 0:
+                self._update_task(task_id, phase="PROCESSING")
+            self._flush_pending(candidate_index)
+            self._drain_uploads(candidate_index)
+            if diff_deletions is not None:
+                for path in sorted(diff_deletions - seen_paths):
+                    entries.append((path, "DELETE", None))
+            else:
+                for path in sorted(set(old_view) - seen_paths):
+                    entries.append((path, "DELETE", None))
+            if versions:
+                candidate_index.insert_entry_versions(versions)
+            candidate_index.insert_snapshot(
+                SnapshotRecord(
+                    snapshot_id=snapshot_id,
+                    commit_order=commit_order,
+                    source_snapshot_guid=snapshot.guid,
+                    source_created_at_ns=snapshot.creation_ns,
+                    parent_snapshot_id=(
+                        previous.snapshot_id if previous is not None else None
+                    ),
+                    snapshot_type=snapshot_type,
+                ),
+                entries,
+            )
+            candidate_index.refresh_files()
+            self._wait_if_paused()
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise AppError("backup cancelled")
+            self._update_task(task_id, phase="PUBLISHING")
+            self._report("PUBLISHING", message="uploading manifests/catalog")
+
+            def switch_callback() -> None:
+                nonlocal published
+                published = True
+                candidate_db.close()
+                self.database.atomic_switch_to(candidate_path)
+
+            publish_started = True
+            service = RemoteSnapshotService(
+                repo_id=self.repo_id,
+                storage=self.storage,
+                ledger=self.ledger,
+                index=candidate_index,
+                layout=self.layout,
+                work_dir=self.work_dir,
+                retention=self.settings.retention,
+                codec=CatalogCodec(self.repo_key, allow_plaintext=self.repo_key is None),
+                fault_hook=self.fault_hook,
+            )
+            loaded = service.publish_snapshot(
+                snapshot_id,
+                task_id=task_id,
+                switch_callback=switch_callback,
+            )
+            # Apply the repository's recovery-point limit after the commit.
+            with contextlib.suppress(Exception):
+                limit = self.ledger.max_remote_snapshots()
+                if limit is None:
+                    limit = self.settings.retention.max_remote_snapshots
+                if limit is not None:
+                    live_service = RemoteSnapshotService(
+                        repo_id=self.repo_id,
+                        storage=self.storage,
+                        ledger=self.ledger,
+                        index=self.index,
+                        layout=self.layout,
+                        work_dir=self.work_dir,
+                        retention=self.settings.retention,
+                        codec=CatalogCodec(
+                            self.repo_key,
+                            allow_plaintext=self.repo_key is None,
+                        ),
+                    )
+                    if len(live_service.list_recovery_points()) > limit:
+                        live_service.set_max_remote_snapshots(limit)
+            final_generation = self.index.meta().generation
+            if self._used_full_scan:
+                self.ledger.set_config(
+                    "last_full_hash_ns", utc_now_ns()
+                )
+            self._update_task(
+                task_id,
+                phase="COMPLETED",
+                status=TaskStatus.COMPLETED,
+                finished_at_ns=utc_now_ns(),
+            )
+            self._report(
+                "COMPLETED",
+                done=entry_count,
+                total=entry_count,
+                message=f"generation {loaded.catalog.generation}",
+            )
+            # Keep the current and previous task snapshots; remove older ones
+            # owned by this task prefix.
+            self._cleanup_old_snapshots(snapshot.name)
+            return BackupOutcome(
+                task_id=task_id,
+                snapshot_id=snapshot_id,
+                generation=final_generation,
+                files=self.files,
+                uploaded_objects=self.uploaded_objects,
+                reused_contents=self.reused_contents,
+                bytes_uploaded=self.bytes_uploaded,
+                scan=scanner.report(entry_count),
+            )
+        except BaseException as exc:
+            message = exc.message if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
+            rate_limited = isinstance(exc, RateLimitedError)
+            with contextlib.suppress(Exception):
+                self._update_task(
+                    task_id,
+                    phase="WAITING_RATE_LIMIT" if rate_limited else "FAILED",
+                    status=TaskStatus.BLOCKED if rate_limited else TaskStatus.FAILED,
+                    finished_at_ns=utc_now_ns(),
+                    error_code=getattr(exc, "code", "BACKUP_FAILED"),
+                    error_message=message[:2000],
+                )
+            self._stop_uploader()
+            if not publish_started:
+                self._delete_uploaded_objects()
+            if snapshot is not None and not publish_started and not rate_limited:
+                with contextlib.suppress(Exception):
+                    self.zfs.cleanup_snapshot(snapshot.name)
+            raise
+        finally:
+            if self._upload_thread is not None and self._upload_thread.is_alive():
+                self._stop_uploader()
+            if candidate_db is not None:
+                with contextlib.suppress(Exception):
+                    candidate_db.close()
+            if candidate_path is not None and candidate_path.exists():
+                with contextlib.suppress(OSError):
+                    candidate_path.unlink()
+
+    # --------------------------------------------------------------- contents
+    def _content_for_entry(
+        self, index: IndexStore, item: Any, old: EntryVersion | None
+    ) -> str | None:
+        if item.entry_type != "FILE" or item.size == 0:
+            return None
+        data_path = item.data_path
+        if data_path is None:
+            raise IntegrityError(f"regular file has no data path: {item.path!r}")
+        fingerprint = Fingerprinter().hash_file(os.fsdecode(data_path))
+        self._report(
+            "HASHING",
+            message=f"{item.path.decode('utf-8', 'backslashreplace')}",
+        )
+        if old is not None and old.content_id and old.entry_type == "FILE":
+            existing = index.get_content(old.content_id)
+            old_objects = {
+                segment.object_id
+                for segment in index.segments_for_content(old.content_id)
+            }
+            if old_objects & self._faulted_objects:
+                existing = None
+            if (
+                existing is not None
+                and existing.plaintext_size == fingerprint.size
+                and existing.plaintext_sha1.upper() == fingerprint.sha1.upper()
+                and existing.plaintext_blake3 == fingerprint.blake3
+            ):
+                self.reused_contents += 1
+                return old.content_id
+        if self.repo_key is None:
+            raise ValidationError(
+                "a repository key is required to encrypt new file contents"
+            )
+        content_id = secrets.token_hex(16)
+        with _file_source(data_path) as plaintext:
+            prepared = EncryptedFileSource.create(
+                plaintext,
+                self.repo_key,
+                chunk_size=min(
+                    self.settings.resources.buffer_bytes, 16 * 1024 * 1024
+                ),
+            )
+        header_raw = prepared.header_bytes
+        cipher_size = prepared.size
+        can_pack = (
+            self.pack_enabled
+            and cipher_size <= self.small_file_max
+            and BLOCK_HEADER_SIZE + cipher_size <= self.logical_block_max
+        )
+        if can_pack:
+            if (
+                self._pending
+                and BLOCK_HEADER_SIZE + self._pending_bytes + cipher_size
+                > self.logical_block_max
+            ):
+                self._flush_pending(index)
+            self._pending.append(
+                _PendingMember(
+                    content_id=content_id,
+                    path=item.path,
+                    header=header_raw,
+                    cipher_size=cipher_size,
+                    plaintext_size=fingerprint.size,
+                    plaintext_sha1=fingerprint.sha1,
+                    plaintext_blake3=fingerprint.blake3,
+                )
+            )
+            self._pending_bytes += cipher_size
+            return content_id
+
+        # Any non-packed file seals the pending pack first to preserve the
+        # scan/consumption ordering and fixed layout.
+        if self._pending:
+            self._flush_pending(index)
+        self._upload_file_content(
+            index,
+            content_id=content_id,
+            path=item.data_path or item.path,
+            header=header_raw,
+            cipher_size=cipher_size,
+            fingerprint=fingerprint,
+        )
+        return content_id
+
+    def _upload_file_content(
+        self,
+        index: IndexStore,
+        *,
+        content_id: str,
+        path: bytes,
+        header: bytes,
+        cipher_size: int,
+        fingerprint: Any,
+    ) -> None:
+        FileHeader.decode(header)
+        plaintext = _file_source(path)
+        source = EncryptedFileSource.from_header(
+            plaintext, self.repo_key, header
+        )
+        self._open_sources.append(source)
+        content = FileContent(
+            content_id=content_id,
+            plaintext_size=fingerprint.size,
+            plaintext_sha1=fingerprint.sha1,
+            plaintext_blake3=fingerprint.blake3,
+            encrypted_size=cipher_size,
+            crypto_format_version=1,
+            encrypted_header=header,
+        )
+        if not self.split_enabled:
+            self._enqueue_block(
+                index,
+                members=[BlockMember(source, 0, source.size)],
+                contents=[content],
+                segment_specs=[(content_id, 0, 0, 0, source.size)],
+            )
+            return
+        segment_no = 0
+        offset = 0
+        while offset < source.size:
+            length = min(
+                source.size - offset, self.logical_block_max - BLOCK_HEADER_SIZE
+            )
+            self._enqueue_block(
+                index,
+                members=[BlockMember(source, offset, length, offset)],
+                contents=[content],
+                segment_specs=[(content_id, segment_no, offset, 0, length)],
+            )
+            segment_no += 1
+            offset += length
+        self._report("UPLOADING", message=f"queued {path.decode('utf-8', 'backslashreplace')}")
+
+    def _incremental_candidates(
+        self, previous: SnapshotRecord, snapshot: Any, root: Path,
+        old_view: dict[bytes, EntryVersion], index: IndexStore,
+    ) -> tuple[list[bytes], set[bytes]] | None:
+        """Return diff candidates or ``None`` when a full scan is required.
+
+        Only file/symlink additions, modifications and removals are accepted.
+        Directory changes, renames, hardlink topology changes, unknown type
+        columns and any diff failure fall back to a complete verification scan.
+        """
+        if self.full_hash_interval_days <= 0:
+            return None
+        last_full = int(self.ledger.get_config("last_full_hash_ns", 0) or 0)
+        if last_full and (
+            utc_now_ns() - last_full
+            >= self.full_hash_interval_days * 86400 * 1_000_000_000
+        ):
+            logger.info("periodic full hash is due; full scan")
+            return None
+        old = None
+        try:
+            for item in self.zfs.list_snapshots():
+                if item.guid == previous.source_snapshot_guid:
+                    old = item
+                    break
+        except Exception:
+            return None
+        if old is None:
+            logger.info("previous task snapshot is no longer available; full scan")
+            return None
+        try:
+            mountpoint = self.zfs.get_property(self.dataset, "mountpoint").rstrip("/")
+        except Exception:
+            return None
+        if not mountpoint or mountpoint == "-":
+            return None
+        prefix = mountpoint.encode() + b"/"
+        sub = self.source_subdir.strip("/").encode()
+        if sub:
+            prefix += sub + b"/"
+        candidates: set[bytes] = set()
+        deletions: set[bytes] = set()
+        # A current path whose object is known missing/corrupt must be
+        # re-encrypted and re-uploaded even if the source content is unchanged.
+        for path, version in old_view.items():
+            if not version.content_id:
+                continue
+            objects = {
+                segment.object_id
+                for segment in index.segments_for_content(version.content_id)
+            }
+            if objects & self._faulted_objects:
+                candidates.add(path)
+        matched = 0
+        try:
+            diff = self.zfs.diff(old, snapshot)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("zfs diff failed; full scan: %s", exc)
+            return None
+        for entry in diff:
+            if entry.kind == ZfsDiffType.RENAMED or entry.link_delta is not None:
+                logger.info("directory/hardlink diff event; full scan")
+                return None
+            paths = [entry.path]
+            if entry.new_path is not None:
+                paths.append(entry.new_path)
+            for raw in paths:
+                if not raw.startswith(prefix):
+                    continue
+                matched += 1
+                relative = b"/" + raw[len(prefix):]
+                if entry.kind == ZfsDiffType.REMOVED:
+                    if entry.file_type == "D":
+                        return None
+                    deletions.add(relative)
+                else:
+                    if entry.file_type not in {"F", "L"}:
+                        return None
+                    candidates.add(relative)
+        # A changed path that is also listed as removed is ambiguous.
+        if candidates & deletions:
+            return None
+        if diff and not matched and not sub:
+            # Paths were not under the dataset mountpoint: the diff format is
+            # not what this adapter expects, so fall back rather than miss data.
+            return None
+        return sorted(candidates), deletions
+
+    def _flush_pending(self, index: IndexStore) -> None:
+        if not self._pending:
+            return
+        members: list[_PendingMember] = list(self._pending)
+        self._pending.clear()
+        self._pending_bytes = 0
+        sources = []
+        block_members = []
+        contents = []
+        segment_specs = []
+        block_offset = 0
+        try:
+            for member in members:
+                plaintext = _file_source(
+                    os.fsencode(self._resolve_original_path(member.path))
+                )
+                source = EncryptedFileSource.from_header(
+                    plaintext, self.repo_key, member.header
+                )
+                sources.append(source)
+                self._open_sources.append(source)
+                block_members.append(BlockMember(source, 0, member.cipher_size))
+                contents.append(
+                    FileContent(
+                        content_id=member.content_id,
+                        plaintext_size=member.plaintext_size,
+                        plaintext_sha1=member.plaintext_sha1,
+                        plaintext_blake3=member.plaintext_blake3,
+                        encrypted_size=member.cipher_size,
+                        crypto_format_version=1,
+                        encrypted_header=member.header,
+                    )
+                )
+                segment_specs.append(
+                    (member.content_id, 0, 0, block_offset, member.cipher_size)
+                )
+                block_offset += member.cipher_size
+            self._enqueue_block(
+                index,
+                members=block_members,
+                contents=contents,
+                segment_specs=segment_specs,
+            )
+        finally:
+            pass
+
+
+    def _resolve_original_path(self, relative_path: bytes) -> bytes:
+        if self.current_snapshot_root is None:
+            raise IntegrityError("snapshot root is not set")
+        return os.path.join(self.current_snapshot_root, relative_path.lstrip(b"/"))
+
+    def _start_uploader(self) -> None:
+        if self._upload_queue is not None:
+            return
+        self._upload_queue = queue.Queue(
+            maxsize=max(1, int(self.settings.resources.upload_queue_max_items))
+        )
+        self._upload_thread = threading.Thread(
+            target=self._upload_worker,
+            name=f"nasb-upload-{self.repo_id[:8]}",
+            daemon=True,
+        )
+        self._upload_thread.start()
+
+    def _raise_upload_error(self) -> None:
+        if self._upload_error is not None:
+            raise self._upload_error
+
+    def _enqueue_block(
+        self,
+        index: IndexStore,
+        *,
+        members: list[BlockMember],
+        contents: list[FileContent],
+        segment_specs: list[tuple[str, int, int, int, int]],
+    ) -> None:
+        self._raise_upload_error()
+        if self._upload_queue is None:
+            raise IntegrityError("uploader was not started")
+        block = LogicalBlockSource(members)
+        object_id = secrets.token_hex(16)
+        # Content metadata is written by the producer; object/segment rows are
+        # written after the uploader has verified the object so the candidate
+        # index never references an unverified object.
+        index.upsert_file_contents(contents)
+        job = (block, object_id, segment_specs)
+        # A full queue blocks the producer; this is the required backpressure.
+        self._upload_queue.put(job)
+
+    def _upload_worker(self) -> None:
+        assert self._upload_queue is not None
+        while True:
+            job = self._upload_queue.get()
+            try:
+                if job is None:
+                    return
+                if self._upload_error is not None:
+                    continue
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise AppError("backup cancelled")
+                block, object_id, segment_specs = job
+                size, sha1, prefix = source_identity(block)
+                folder_id = self.layout.object_folder(self.storage, object_id)
+                uploaded = self.storage.upload_source(
+                    folder_id,
+                    object_name(object_id),
+                    block,
+                    sha1=sha1,
+                    prefix_sha1=prefix,
+                    content_type="application/octet-stream",
+                    progress=self._upload_progress,
+                ).info
+                if not uploaded.matches(size=size, sha1=sha1):
+                    raise IntegrityError("uploaded logical block identity mismatch")
+                self._uploaded_remote.append((uploaded.parent_id, uploaded.file_id))
+                self._upload_results.append(
+                    (object_id, uploaded, size, sha1, segment_specs)
+                )
+            except BaseException as exc:  # noqa: BLE001 - surfaced to producer
+                if self._upload_error is None:
+                    self._upload_error = exc
+            finally:
+                self._upload_queue.task_done()
+
+    def _drain_uploads(self, index: IndexStore) -> None:
+        if self._upload_queue is None:
+            return
+        self._upload_queue.join()
+        self._upload_queue.put(None)
+        if self._upload_thread is not None:
+            self._upload_thread.join(timeout=60)
+        try:
+            self._raise_upload_error()
+            for object_id, uploaded, size, sha1, segment_specs in self._upload_results:
+                index.upsert_objects(
+                    [
+                        ObjectRecord(
+                            object_id=object_id,
+                            object_kind="DATA",
+                            layout_version=1,
+                            remote_parent_id=uploaded.parent_id,
+                            remote_file_id=uploaded.file_id,
+                            remote_name=uploaded.name,
+                            pick_code=uploaded.pick_code,
+                            ciphertext_size=size,
+                            ciphertext_sha1=sha1,
+                            verified_at_ns=utc_now_ns(),
+                        )
+                    ]
+                )
+                index.insert_content_segments(
+                    [
+                        ContentSegment(
+                            content_id=content_id,
+                            segment_no=segment_no,
+                            object_id=object_id,
+                            file_cipher_offset=file_offset,
+                            object_offset=BLOCK_HEADER_SIZE + block_offset,
+                            segment_length=length,
+                        )
+                        for (
+                            content_id,
+                            segment_no,
+                            file_offset,
+                            block_offset,
+                            length,
+                        ) in segment_specs
+                    ]
+                )
+                self.uploaded_objects += 1
+                self.bytes_uploaded += size
+        finally:
+            self._close_sources()
+
+    def _stop_uploader(self) -> None:
+        if self._upload_queue is None:
+            self._close_sources()
+            return
+        # Drop queued work, then let an in-flight upload finish before closing
+        # the plaintext sources it may still be reading.
+        with contextlib.suppress(Exception):
+            while True:
+                self._upload_queue.get_nowait()
+                self._upload_queue.task_done()
+        with contextlib.suppress(Exception):
+            self._upload_queue.put_nowait(None)
+        if self._upload_thread is not None:
+            self._upload_thread.join(timeout=60)
+        self._close_sources()
+
+    def _close_sources(self) -> None:
+        for source in self._open_sources:
+            with contextlib.suppress(Exception):
+                source.plaintext.close()
+        self._open_sources.clear()
+
+    def _delete_uploaded_objects(self) -> None:
+        for parent_id, file_id in self._uploaded_remote:
+            with contextlib.suppress(Exception):
+                self.storage.delete_files(parent_id, [file_id])
+
+    def _wait_if_paused(self) -> None:
+        while self.pause_event is not None and self.pause_event.is_set():
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise AppError("backup cancelled")
+            self._report("PAUSED", message="backup paused")
+            time.sleep(0.2)
+
+    def _upload_progress(self, done: int, total: int) -> None:
+        self._report("UPLOADING", done=done, total=total)
+
+    # ------------------------------------------------------------- cleanup
+    def _cleanup_old_snapshots(self, current_name: str) -> None:
+        with contextlib.suppress(Exception):
+            snapshots = [
+                item
+                for item in self.zfs.list_snapshots()
+                if item.name.startswith(f"{self.settings.zfs.snapshot_prefix}-")
+            ]
+            snapshots.sort(key=lambda item: item.creation_ns, reverse=True)
+            keep = {item.name for item in snapshots[:2]}
+            keep.add(current_name)
+            for item in snapshots:
+                if item.name in keep:
+                    continue
+                with contextlib.suppress(Exception):
+                    self.zfs.cleanup_snapshot(item.name)
+
+
+def _file_source(path: bytes):
+    from app.utils.streams import FilePayloadSource
+
+    return FilePayloadSource(os.fsdecode(path))
+
+
+def _same_entry(old: EntryVersion, new: EntryVersion) -> bool:
+    return (
+        old.entry_type == new.entry_type
+        and old.content_id == new.content_id
+        and old.link_target == new.link_target
+        and old.mode == new.mode
+        and old.uid == new.uid
+        and old.gid == new.gid
+        and old.acl_type == new.acl_type
+        and old.acl_blob == new.acl_blob
+        and old.mtime_ns == new.mtime_ns
+        and old.nlink == new.nlink
+    )

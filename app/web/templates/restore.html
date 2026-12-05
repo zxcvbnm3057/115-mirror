@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}恢复 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>恢复浏览</h1><p class="muted">浏览、搜索历史版本；明文下载需要加密/恢复模块提供解密器。</p></div></div>
+<form method="get" action="/restore" class="panel inline-form">
+  <label>仓库<select name="repo" data-autosubmit="1">
+    <option value="">— 选择 —</option>
+    {% for r in repos %}<option value="{{ r.repo_id }}" {% if r.repo_id == repo %}selected{% endif %}>{{ r.name }}</option>{% endfor %}
+  </select></label>
+  {% if repo %}
+  <label>快照<select name="snapshot">
+    {% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == snapshot %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }} · {{ s.snapshot_type }}</option>{% endfor %}
+  </select></label>
+  <label>目录<input name="path" value="{{ path }}" placeholder="/目录"></label>
+  <label>搜索<input name="q" value="{{ query }}" placeholder="文件名"></label>
+  <button class="button" type="submit">打开</button>
+  {% endif %}
+</form>
+{% if not restore_available %}<div class="flash warn">当前构建未配置解密器：可浏览元数据、比较与查看历史版本，但浏览器明文下载不可用。</div>{% endif %}
+{% if repo %}
+<section class="panel">
+  <h2>恢复执行</h2>
+  <form method="post" action="/restore/run" class="stack compact" data-confirm="恢复会写入目标目录，确定继续？">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="repo" value="{{ repo }}">
+    <input type="hidden" name="snapshot" value="{{ snapshot }}">
+    <div class="grid2">
+      <label>恢复目标绝对路径（恢复盘）<input name="target" placeholder="/restore/dataset" required></label>
+      <label>子树路径前缀<input name="path" value="{{ path }}"></label>
+    </div>
+    <div class="grid2">
+      <label class="check"><input type="checkbox" name="overwrite" value="yes"> 覆盖已存在目标</label>
+      <label class="check"><input type="checkbox" name="apply_owner" value="yes"> 恢复数值 UID/GID</label>
+      <label class="check"><input type="checkbox" name="root_mode" value="yes"> 恢复为 root:root / 0755（清除 ACL）</label>
+    </div>
+    <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认执行恢复</label>
+    <button class="primary" type="submit">开始恢复</button>
+  </form>
+  <p class="muted small">恢复目标应由恢复任务独占；不覆盖时冲突条目跳过并报告。目录/整份恢复与浏览器单文件下载共用同一执行器。</p>
+  {% if restore_job %}
+  <div class="button-row">
+    <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ repo }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停恢复</button></form>
+    <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ repo }}"><input type="hidden" name="action" value="resume"><button class="button" type="submit">继续恢复</button></form>
+    <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ repo }}"><input type="hidden" name="action" value="cancel"><button class="button danger" type="submit">取消恢复</button></form>
+  </div>
+  {% endif %}
+</section>
+<section class="panel">
+  <div class="table-wrap"><table>
+    <thead><tr><th>路径</th><th>类型</th><th>内容 ID</th><th>mtime</th><th>权限</th><th></th></tr></thead>
+    <tbody>
+    {% for entry in entries %}
+      <tr>
+        <td>{{ entry.path | display_path }}</td><td>{{ entry.version.entry_type }}</td>
+        <td class="tiny"><code>{{ entry.version.content_id or '-' }}</code></td><td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
+        <td><code>{{ entry.version.mode | modeformat }}</code></td>
+        <td>{% if restore_available and entry.version.entry_type == 'FILE' %}<a class="button tiny" href="/restore/download?repo={{ repo }}&snapshot={{ snapshot }}&path={{ entry.path | display_path | urlquote }}">下载</a>{% endif %}</td>
+      </tr>
+    {% else %}<tr><td colspan="6" class="muted">没有条目；可选择目录或输入搜索词。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% if history %}
+<section class="panel"><h2>路径历史版本</h2>
+  <div class="table-wrap"><table><thead><tr><th>版本</th><th>类型</th><th>权限</th><th>mtime</th><th>内容 ID</th></tr></thead><tbody>
+  {% for v in history %}<tr><td><code class="tiny">{{ v.entry_version_id }}</code></td><td>{{ v.entry_type }}</td><td><code>{{ v.mode | modeformat }}</code></td><td>{{ v.mtime_ns | dtformat }}</td><td><code class="tiny">{{ v.content_id or '-' }}</code></td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+{% endif %}
+<div class="flash warn">目录/整份恢复执行器属于恢复模块；本控制台提供元数据浏览、历史版本与（配置解密器后的）单文件浏览器下载。</div>
+{% endif %}
+{% endblock %}

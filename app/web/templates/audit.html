@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}审计日志 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>审计日志</h1><p class="muted">敏感操作的操作者、时间、类型与结果；独立于应用日志持久化。</p></div></div>
+<section class="panel">
+  <div class="table-wrap"><table>
+    <thead><tr><th>时间</th><th>操作</th><th>操作者</th><th>目标</th><th>结果</th><th>来源 IP</th><th>详情</th></tr></thead>
+    <tbody>
+    {% for e in entries %}<tr>
+      <td class="small">{{ e.ts_ns | dtformat }}</td><td><code>{{ e.action }}</code></td><td>{{ e.actor }}</td><td>{{ e.target }}</td>
+      <td><span class="badge">{{ e.result }}</span></td><td>{{ e.client_ip }}</td><td class="tiny"><code>{{ e.details | tojson }}</code></td>
+    </tr>{% else %}<tr><td colspan="7" class="muted">暂无审计记录。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

@@ -1,0 +1,102 @@
+# Copy to config/config.toml and adjust. Environment variables NASB_* override
+# the corresponding values (see app/config.py).
+
+[paths]
+data_dir = "data"
+database_dir = "data/db"
+log_dir = "data/logs"
+temp_dir = "data/tmp"
+state_dir = "data/state"
+secret_dir = "data/secrets"
+
+[web]
+# Bind to a trusted management network only; terminate TLS in a reverse proxy.
+host = "127.0.0.1"
+port = 8787
+secure_cookies = false          # set true behind HTTPS
+trust_proxy_headers = false     # set true only behind a trusted reverse proxy
+session_ttl_seconds = 43200
+login_max_attempts = 5
+login_window_seconds = 900
+scheduler_enabled = true
+scheduler_poll_seconds = 15
+lockout_seconds = 900
+
+[115]
+# Keep secrets in data/secrets or the environment, not in a public repository.
+app_id = ""
+app_secret = ""
+redirect_uri = ""               # must match the registered app callback
+token_file = "data/secrets/115-tokens.json"
+api_min_interval_seconds = 0.2  # FIFO request pacing for the account
+rate_limit_max_attempts = 8
+rate_limit_base_delay_seconds = 1.0
+rate_limit_max_delay_seconds = 60.0
+rate_limit_jitter_seconds = 0.25
+request_timeout_seconds = 60
+connect_timeout_seconds = 15
+max_retries = 4
+account_concurrency = 2
+download_concurrency = 2
+multipart_threshold_bytes = 67108864
+multipart_part_size_bytes = 16777216
+max_parts = 10000
+max_object_size_bytes = 16106127360
+upload_visibility_attempts = 8
+upload_visibility_delay_seconds = 1.5
+oss_signature_version = "v1"
+
+[zfs]
+enabled = true
+binary = "/sbin/zfs"
+dataset = ""                    # e.g. "tank/photos"; per-task overrides in the UI
+snapshot_prefix = "s115"
+hold_tag = "nasbackup"
+command_timeout_seconds = 60
+snapdir_required = true
+# mock = true                  # tests/demo only: in-memory CLI backend
+
+[retention]
+# Omit or leave empty to keep every recovery point.
+# max_remote_snapshots = 30
+rollback_window_seconds = 604800   # 7 days
+gc_isolation_seconds = 86400       # 24 hours
+gc_batch_size = 100
+delete_confirm_interval_seconds = 2.0
+delete_confirm_budget_seconds = 600
+
+[resources]
+buffer_bytes = 4194304
+upload_queue_max_items = 64
+download_concurrency = 2
+task_memory_limit_bytes = 536870912
+split_enabled = false
+pack_small_files_enabled = false
+logical_block_max_bytes = 268435456
+small_file_max_bytes = 1048576
+hash_interval_days = 30
+db_integrity_interval_days = 7
+
+[logging]
+level = "INFO"
+json = false
+file_name = "nasbackup.log"
+audit_file_name = "audit.jsonl"
+max_bytes = 10485760
+backups = 5
+
+[alerts]
+webhook_url = ""
+timeout_seconds = 10
+# SMTP gateway for backup results and alerts.  Prefer configuring the
+# password in the Web console (sealed at rest); this file may be 0600.
+smtp_enabled = false
+smtp_host = ""
+smtp_port = 587
+smtp_security = "starttls"   # starttls | ssl | none
+smtp_username = ""
+smtp_password = ""
+smtp_from = ""
+smtp_to = ""
+smtp_timeout_seconds = 15
+smtp_subject_prefix = "[NASB]"

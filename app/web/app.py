@@ -1,0 +1,263 @@
+"""FastAPI application factory for the management console."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from app import __version__
+from app.config import Settings, load_settings
+from app.errors import AppError
+from app.web.audit import AuditLog
+from app.web.auth import AuthStore
+from app.web.registry import RepositoryRegistry
+from app.web.routes import build_router
+from app.web.runtime import RuntimeStore
+from app.web.scheduler import BackupScheduler
+from app.web.services import (
+    AppContext,
+    BackupEngine,
+    ContentReader,
+)
+
+logger = logging.getLogger(__name__)
+
+CSRF_COOKIE = "nasb_csrf"
+SESSION_COOKIE_DEFAULT = "nasb_session"
+PUBLIC_PATHS = {"/login", "/setup", "/healthz"}
+
+
+def create_app(
+    settings_path: str | Path | None = None,
+    *,
+    settings: Settings | None = None,
+    storage_override: object | None = None,
+    backup_engine: BackupEngine | None = None,
+    content_reader: ContentReader | None = None,
+) -> FastAPI:
+    base_settings = settings or load_settings(settings_path)
+    base_settings.paths.ensure()
+    runtime = RuntimeStore(base_settings.paths.state_dir / "runtime.json")
+    effective = runtime.apply(base_settings)
+    auth = AuthStore(
+        effective.paths.state_dir / "auth.sqlite",
+        session_ttl_seconds=effective.web.session_ttl_seconds,
+        max_login_attempts=effective.web.login_max_attempts,
+        login_window_seconds=effective.web.login_window_seconds,
+        lockout_seconds=effective.web.lockout_seconds,
+    )
+    audit = AuditLog(effective.paths.log_dir / effective.logging.audit_file_name)
+    registry = RepositoryRegistry(effective.paths.state_dir / "repositories.json")
+    context = AppContext(
+        settings=base_settings,
+        runtime=runtime,
+        registry=registry,
+        audit=audit,
+        storage_override=storage_override,
+        backup_engine=backup_engine,
+        content_reader=content_reader,
+    )
+
+    scheduler = BackupScheduler(
+        context, poll_seconds=effective.web.scheduler_poll_seconds
+    )
+    web_dir = Path(__file__).resolve().parent
+    templates = Jinja2Templates(directory=str(web_dir / "templates"))
+    _install_template_helpers(templates)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if effective.web.scheduler_enabled:
+            scheduler.start()
+        try:
+            yield
+        finally:
+            scheduler.stop()
+            context.close()
+
+    fastapi_kwargs = dict(
+        title="NAS 115 Backup Console",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    # FastAPI's optional native telemetry middleware is not needed for an
+    # offline admin appliance; pass the flag only when the installed version
+    # supports it (0.165+).
+    if "telemetry" in inspect.signature(FastAPI).parameters:
+        fastapi_kwargs["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+        }
+    app = FastAPI(**fastapi_kwargs)
+    app.state.context = context
+    app.state.scheduler = scheduler
+    app.state.auth = auth
+    app.state.audit = audit
+    app.state.registry = registry
+    app.state.templates = templates
+    app.state.settings = effective
+
+    app.mount("/static", StaticFiles(directory=str(web_dir / "static")), name="static")
+
+    @app.middleware("http")
+    async def gate(request: Request, call_next):
+        ctx: AppContext = request.app.state.context
+        current = ctx.effective_settings()
+        cookie_name = current.web.session_cookie or SESSION_COOKIE_DEFAULT
+        token = request.cookies.get(cookie_name, "")
+        session = auth.get_session(token) if token else None
+        request.state.session = session
+        request.state.settings = current
+        request.state.client_ip = _client_ip(request, current.web.trust_proxy_headers)
+
+        csrf_cookie = request.cookies.get(CSRF_COOKIE, "")
+        new_cookie = False
+        if not csrf_cookie:
+            csrf_cookie = secrets.token_urlsafe(24)
+            new_cookie = True
+        if session is not None:
+            csrf_cookie = session.csrf_token
+        request.state.csrf = csrf_cookie
+
+        path = request.url.path
+        has_admin = auth.has_admin()
+        if not has_admin and path not in PUBLIC_PATHS and not path.startswith("/static"):
+            return RedirectResponse("/setup", status_code=303)
+        if has_admin and path == "/setup":
+            return RedirectResponse("/", status_code=303)
+        if (
+            has_admin
+            and path not in PUBLIC_PATHS
+            and not path.startswith("/static")
+            and session is None
+        ):
+            if path.startswith("/api/"):
+                return JSONResponse({"error": "authentication required"}, status_code=401)
+            target = f"/login?next={path}"
+            return RedirectResponse(target, status_code=303)
+        if path == "/login" and session is not None:
+            return RedirectResponse("/", status_code=303)
+
+        response = await call_next(request)
+        if new_cookie or (
+            session is not None and request.cookies.get(CSRF_COOKIE) != session.csrf_token
+        ):
+            response.set_cookie(
+                CSRF_COOKIE,
+                request.state.csrf,
+                httponly=False,
+                samesite="lax",
+                secure=current.web.secure_cookies,
+                max_age=current.web.session_ttl_seconds,
+            )
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; script-src 'self'; "
+            "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'",
+        )
+        if path.startswith("/api/") or path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    @app.exception_handler(AppError)
+    async def _app_error(request: Request, exc: AppError):
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(exc.to_dict(), status_code=exc.http_status)
+        message = exc.message.replace("\n", " ")
+        referer = request.headers.get("referer", "")
+        target = "/"
+        if referer:
+            parsed = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(referer)
+            if parsed.netloc == request.url.netloc and parsed.path:
+                target = parsed.path
+                if parsed.query:
+                    target += "?" + parsed.query
+        separator = "&" if "?" in target else "?"
+        return RedirectResponse(
+            f"{target}{separator}err={_quote(message)}",
+            status_code=303,
+        )
+
+    app.include_router(build_router())
+    return app
+
+
+def _client_ip(request: Request, trust_proxy: bool) -> str:
+    if trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
+    return request.client.host if request.client else ""
+
+
+def _quote(value: str) -> str:
+    from urllib.parse import quote
+
+    return quote(value[:1000], safe="")
+
+
+def _install_template_helpers(templates: Jinja2Templates) -> None:
+    import datetime as dt
+    from urllib.parse import quote
+
+    from app.utils.time import format_duration, ns_to_datetime
+
+    def display_path(value: bytes | str | None) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            value = value.encode("utf-8", "surrogateescape")
+        return value.decode("utf-8", "backslashreplace")
+
+    def sizeformat(value: int | float | None) -> str:
+        if value is None:
+            return "-"
+        number = float(value)
+        for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+            if abs(number) < 1024 or unit == "TiB":
+                return f"{number:.1f} {unit}" if unit != "B" else f"{int(number)} B"
+            number /= 1024
+        return f"{number:.1f} TiB"
+
+    def dtformat(value: int | float | None, *, ns: bool = True) -> str:
+        if value is None:
+            return "-"
+        if ns:
+            moment = ns_to_datetime(int(value))
+        else:
+            moment = dt.datetime.fromtimestamp(float(value), tz=dt.UTC)
+        return moment.strftime("%Y-%m-%d %H:%M:%SZ") if moment else "-"
+
+    def duration(value: float | None) -> str:
+        return format_duration(value)
+
+    templates.env.filters["display_path"] = display_path
+    templates.env.filters["sizeformat"] = sizeformat
+    templates.env.filters["dtformat"] = dtformat
+    templates.env.filters["duration"] = duration
+    templates.env.filters["urlquote"] = lambda value: quote(str(value), safe="")
+    templates.env.filters["modeformat"] = lambda value: oct(int(value or 0) & 0o7777)
+    templates.env.filters["offsetformat"] = _format_offset
+    templates.env.globals["app_version"] = __version__
+
+
+def _format_offset(minutes: int | None) -> str:
+    value = int(minutes or 0)
+    sign = "+" if value >= 0 else "-"
+    value = abs(value)
+    return f"UTC{sign}{value // 60:02d}:{value % 60:02d}"

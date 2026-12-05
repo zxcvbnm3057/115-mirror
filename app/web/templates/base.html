@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}NAS 115 Backup{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/">🛡️ NAS 115 <span>Backup</span></a>
+  {% if session %}
+  <nav class="nav">
+    <a href="/" class="{% if nav_path == '/' %}active{% endif %}">Dashboard</a>
+    <a href="/tasks" class="{% if nav_path.startswith('/tasks') %}active{% endif %}">备份任务</a>
+    <a href="/running" class="{% if nav_path.startswith('/running') %}active{% endif %}">运行状态</a>
+    <a href="/snapshots" class="{% if nav_path.startswith('/snapshots') %}active{% endif %}">快照</a>
+    <a href="/restore" class="{% if nav_path.startswith('/restore') %}active{% endif %}">恢复</a>
+    <a href="/storage" class="{% if nav_path.startswith('/storage') %}active{% endif %}">存储</a>
+    <a href="/settings" class="{% if nav_path.startswith('/settings') %}active{% endif %}">设置</a>
+    <a href="/audit" class="{% if nav_path.startswith('/audit') %}active{% endif %}">审计</a>
+    <a href="/alerts" class="{% if nav_path.startswith('/alerts') %}active{% endif %}">告警</a>
+  </nav>
+  <div class="userbox">
+    <span class="user">{{ session.username }}</span>
+    <form method="post" action="/logout" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="linkbtn" type="submit">退出</button>
+    </form>
+  </div>
+  {% endif %}
+</header>
+<main class="page">
+  {% if flash_message %}<div class="flash ok">{{ flash_message }}</div>{% endif %}
+  {% if flash_error %}<div class="flash err">{{ flash_error }}</div>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <span>NAS 115 Backup Console v{{ app_version }}</span>
+  <span>单管理员 · 本地优先 · 115 只保存加密对象</span>
+</footer>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

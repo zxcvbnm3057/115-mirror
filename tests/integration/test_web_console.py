@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import load_settings
+from app.web.app import create_app
+from app.web.registry import RepositoryRegistry
+from tests.support import FakeContentReader, InMemoryObjectStorage, seed_repo
+
+
+def settings_for(tmp_path, *, zfs=False):
+    base = load_settings()
+    paths = replace(
+        base.paths,
+        data_dir=tmp_path / "data",
+        database_dir=tmp_path / "data" / "db",
+        log_dir=tmp_path / "data" / "logs",
+        temp_dir=tmp_path / "data" / "tmp",
+        state_dir=tmp_path / "data" / "state",
+        secret_dir=tmp_path / "data" / "secrets",
+    )
+    zfs_settings = replace(base.zfs, mock=True, dataset="tank/web") if zfs else base.zfs
+    return replace(base, paths=paths, zfs=zfs_settings)
+
+
+def extract_csrf(text: str) -> str:
+    match = re.search(r'name="csrf_token" value="([^"]+)"', text)
+    assert match, "csrf token missing"
+    return match.group(1)
+
+
+def setup_admin(client: TestClient, username="admin", password="password123"):
+    page = client.get("/setup")
+    assert page.status_code == 200
+    csrf = extract_csrf(page.text)
+    response = client.post(
+        "/setup",
+        data={
+            "username": username,
+            "password": password,
+            "confirm": password,
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    return password
+
+
+@pytest.fixture()
+def web(tmp_path):
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("remote-root")
+    registry = RepositoryRegistry(tmp_path / "data" / "state" / "repositories.json")
+    reader = FakeContentReader()
+    settings = settings_for(tmp_path)
+    app = create_app(settings=settings, storage_override=storage, content_reader=reader)
+    with TestClient(app) as client:
+        password = setup_admin(client)
+        yield {
+            "client": client,
+            "app": app,
+            "storage": storage,
+            "registry": registry,
+            "root_id": root_id,
+            "reader": reader,
+            "settings": settings,
+            "password": password,
+            "tmp": tmp_path,
+        }
+
+
+def test_setup_login_and_guard(web):
+    client = web["client"]
+    assert client.get("/").status_code == 200
+    # Setup is no longer reachable and redirects to the dashboard.
+    response = client.get("/setup", follow_redirects=False)
+    assert response.status_code == 303
+    # Logout requires CSRF.
+    response = client.post("/logout", follow_redirects=False, data={})
+    assert response.status_code == 303
+    assert client.get("/", follow_redirects=False).status_code == 200
+    # Proper logout ends the session.
+    page = client.get("/settings")
+    csrf = extract_csrf(page.text)
+    response = client.post(
+        "/logout", data={"csrf_token": csrf}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 303 and "/login" in response.headers["location"]
+    # API is JSON 401 rather than an HTML redirect.
+    response = client.get("/api/running", follow_redirects=False)
+    assert response.status_code == 401
+    # Login fails with a wrong password and succeeds with the right one.
+    login_page = client.get("/login")
+    csrf = extract_csrf(login_page.text)
+    bad = client.post(
+        "/login",
+        data={
+            "username": "admin",
+            "password": "nope",
+            "csrf_token": csrf,
+            "next": "/",
+        },
+    )
+    assert "invalid username or password" in bad.text
+    token = csrf
+    good = client.post(
+        "/login",
+        data={
+            "username": "admin",
+            "password": web["password"],
+            "csrf_token": token,
+            "next": "/tasks",
+        },
+        follow_redirects=False,
+    )
+    assert good.status_code == 303 and good.headers["location"] == "/tasks"
+
+
+def test_repo_pages_browse_compare_restore(web):
+    record, db, index, ledger, layout = seed_repo(
+        web["tmp"], web["storage"], web["registry"], repo_id="repo1", task_id="task1"
+    )
+    client = web["client"]
+    for path in ("/", "/tasks", f"/tasks/{record.repo_id}", "/snapshots?repo=repo1", "/alerts"):
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.status_code)
+    browse = client.get("/snapshots/repo1/browse?snapshot_id=s1")
+    assert browse.status_code == 200 and "a.txt" in browse.text
+    compare = client.get("/snapshots/repo1/compare?left=s1&right=s2")
+    assert compare.status_code == 200
+    assert "CONTENT_CHANGED" in compare.text or "CONTENT_CHANGED" in compare.text
+    restore = client.get("/restore?repo=repo1&snapshot=s1&path=/a.txt")
+    assert restore.status_code == 200 and "a.txt" in restore.text
+    download = client.get("/restore/download?repo=repo1&snapshot=s1&path=/a.txt")
+    assert download.status_code == 200
+    assert download.content.startswith(b"plaintext:")
+    assert web["reader"].calls
+    # Snapshot retention can be updated even before remote publication.
+    page = client.get("/snapshots?repo=repo1")
+    csrf = extract_csrf(page.text)
+    response = client.post(
+        "/snapshots/repo1/retention",
+        data={"max_remote_snapshots": "1", "confirm": "yes", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert web["registry"].get("repo1").max_remote_snapshots == 1
+
+
+def test_csrf_rejection_and_settings_audit(web):
+    client = web["client"]
+    # Missing CSRF must not change settings.
+    response = client.post(
+        "/settings/alerts",
+        data={"webhook_url": "https://example.invalid/hook"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert "err=" in response.headers["location"]
+    settings_page = client.get("/settings")
+    assert settings_page.status_code == 200
+    csrf = extract_csrf(settings_page.text)
+    response = client.post(
+        "/settings/alerts",
+        data={"webhook_url": "https://example.invalid/hook", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    audit_path = web["settings"].paths.log_dir / "audit.jsonl"
+    text = audit_path.read_text()
+    assert "settings.alerts" in text
+    # Password change logs out all sessions.
+    response = client.post(
+        "/settings/password",
+        data={
+            "current_password": web["password"],
+            "new_password": "newpassword456",
+            "confirm_password": "newpassword456",
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_create_task_with_mock_zfs(tmp_path):
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("task-root")
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/tasks/new")
+        csrf = extract_csrf(page.text)
+        response = client.post(
+            "/tasks/new",
+            data={
+                "name": "web task",
+                "dataset": "tank/web",
+                "source_subdir": "photos",
+                "remote_root_id": root_id,
+                "schedule_cron": "0 3 * * *",
+                "schedule_utc_offset_minutes": 480,
+                "max_remote_snapshots": "3",
+                "full_hash_interval_days": "14",
+                "concurrency": "2",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        location = response.headers["location"]
+        assert location.startswith("/tasks/")
+        repo_id = location.split("?")[0].rsplit("/", 1)[1]
+        record = app.state.registry.get(repo_id)
+        assert record.dataset == "tank/web"
+        assert record.source_dataset_guid
+        assert record.max_remote_snapshots == 3
+        detail = client.get(location)
+        assert detail.status_code == 200 and "web task" in detail.text
+        audit = (settings.paths.log_dir / "audit.jsonl").read_text()
+        assert "task.create" in audit
+
+
+def test_web_backup_trigger_runs_executable_engine(tmp_path):
+    import time
+
+    from app.web.runtime import RuntimeStore
+
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("backup-target")
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    RuntimeStore(settings.paths.state_dir / "runtime.json").save_repo_key("a" * 64)
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/tasks/new")
+        csrf = extract_csrf(page.text)
+        response = client.post(
+            "/tasks/new",
+            data={
+                "name": "executor task",
+                "dataset": "tank/web",
+                "source_subdir": "",
+                "remote_root_id": root_id,
+                "schedule_cron": "",
+                "schedule_utc_offset_minutes": 0,
+                "max_remote_snapshots": "",
+                "full_hash_interval_days": 30,
+                "concurrency": 1,
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        repo_id = response.headers["location"].split("?")[0].rsplit("/", 1)[1]
+        detail = client.get(f"/tasks/{repo_id}")
+        csrf = extract_csrf(detail.text)
+        response = client.post(
+            f"/tasks/{repo_id}/action",
+            data={"action": "backup", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        deadline = time.time() + 30
+        completed = False
+        while time.time() < deadline:
+            payload = client.get("/api/running").json()["jobs"]
+            matching = [job for job in payload if job["repo_id"] == repo_id]
+            if matching and matching[0]["status"] != "RUNNING":
+                completed = matching[0]["status"] == "COMPLETED"
+                break
+            time.sleep(0.2)
+        assert completed, matching if "matching" in dir() else payload
+        record = app.state.registry.get(repo_id)
+        assert record.last_status == "COMPLETED"
+
+
+def test_runtime_settings_are_editable_in_console(web):
+    client = web["client"]
+    page = client.get("/settings")
+    csrf = extract_csrf(page.text)
+    response = client.post(
+        "/settings/runtime",
+        data={
+            "buffer_bytes": 2 * 1024 * 1024,
+            "upload_queue_max_items": 32,
+            "download_concurrency": 3,
+            "task_memory_limit_bytes": 256 * 1024 * 1024,
+            "hash_interval_days": 14,
+            "db_integrity_interval_days": 3,
+            "log_level": "DEBUG",
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    settings = web["app"].state.context.effective_settings()
+    assert settings.resources.buffer_bytes == 2 * 1024 * 1024
+    assert settings.resources.hash_interval_days == 14
+    assert settings.logging.level == "DEBUG"
+
+
+def test_recovery_pack_export_and_import_in_console(web):
+    record, _db, _index, _ledger, _layout = seed_repo(
+        web["tmp"], web["storage"], web["registry"], repo_id="keys", task_id="keys-task"
+    )
+    web["app"].state.context.runtime.save_repo_key("a" * 64)
+    client = web["client"]
+    page = client.get("/settings")
+    csrf = extract_csrf(page.text)
+    exported = client.post(
+        "/settings/recovery/export",
+        data={
+            "repo": record.repo_id,
+            "passphrase": "correct horse battery",
+            "confirm": "yes",
+            "csrf_token": csrf,
+        },
+    )
+    assert exported.status_code == 200
+    assert exported.content.startswith(b"NBKEY1\n\x00")
+    imported = client.post(
+        "/settings/recovery/import",
+        data={
+            "repo": record.repo_id,
+            "passphrase": "correct horse battery",
+            "confirm": "yes",
+            "csrf_token": csrf,
+        },
+        files={
+            "file": (
+                "keys.nbkey",
+                exported.content,
+                "application/octet-stream",
+            )
+        },
+        follow_redirects=False,
+    )
+    assert imported.status_code == 303

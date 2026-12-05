@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nasbackup"
+version = "0.1.0"
+description = "TrueNAS -> 115 encrypted backup service (core modules)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "httpx>=0.27",
+  "jinja2>=3.1",
+  "python-multipart>=0.0.9",
+  "blake3>=0.4",
+  "cryptography>=42",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8",
+  "pytest-timeout>=2.3",
+]
+dev = [
+  "ruff>=0.6",
+  "pytest>=8",
+  "pytest-timeout>=2.3",
+]
+
+[project.scripts]
+nasbackup = "app.cli:main"
+
+[tool.setuptools]
+packages = [
+  "app",
+  "app.api",
+  "app.backup",
+  "app.core",
+  "app.crypto",
+  "app.hasher",
+  "app.cloud115",
+  "app.restore",
+  "app.snapshot",
+  "app.database",
+  "app.web",
+  "app.utils",
+]
+include-package-data = true
+
+[tool.setuptools.package-data]
+"app.web" = ["templates/*.html", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "integration: end-to-end tests using the local fake 115 server",
+  "slow: comparatively slow tests",
+]
+timeout = 120
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

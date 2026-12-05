@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}浏览快照 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>浏览快照</h1><p class="muted">按提交顺序解析 BASE + 增量链后的完整逻辑视图。</p></div><a class="button" href="/snapshots?repo={{ repo_id }}">返回</a></div>
+<form method="get" action="/snapshots/{{ repo_id }}/browse" class="panel inline-form">
+  <label>快照<select name="snapshot_id" data-autosubmit="1">
+    {% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == snapshot_id %}selected{% endif %}>#{{ s.commit_order }} · {{ s.snapshot_id }} · {{ s.snapshot_type }}</option>{% endfor %}
+  </select></label>
+  <label>路径<input name="path" value="{{ path }}" placeholder="/目录"></label>
+  <label>搜索<input name="q" value="{{ query }}" placeholder="文件名片段"></label>
+  <button class="button" type="submit">浏览</button>
+</form>
+<section class="panel">
+  <div class="table-wrap"><table>
+    <thead><tr><th>路径</th><th>类型</th><th>权限</th><th>UID/GID</th><th>大小</th><th>mtime</th><th>内容 / 链接</th></tr></thead>
+    <tbody>
+    {% for entry in entries %}
+      {% set content = content_meta.get(entry.version.entry_version_id) %}
+      <tr>
+        <td>{% if entry.version.entry_type == 'DIRECTORY' %}<a href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ entry.path | display_path | urlquote }}">📁 {{ entry.path | display_path }}</a>{% else %}{{ entry.path | display_path }}{% endif %}</td>
+        <td>{{ entry.version.entry_type }}</td>
+        <td><code>{{ entry.version.mode | modeformat }}</code></td>
+        <td>{{ entry.version.uid }}:{{ entry.version.gid }}</td>
+        <td>{% if content %}{{ content.plaintext_size | sizeformat }}{% else %}-{% endif %}</td>
+        <td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
+        <td class="tiny">{% if entry.version.link_target is not none %}→ <code>{{ entry.version.link_target | display_path }}</code>{% elif content %}<code>{{ content.plaintext_sha1[:16] }}…</code>{% else %}-{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="muted">没有条目。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <div class="pager">
+    {% if page > 1 %}<a class="button" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ path | urlquote }}&q={{ query | urlquote }}&page={{ page - 1 }}">← 上一页</a>{% endif %}
+    <span class="muted">第 {{ page }} 页</span>
+    {% if has_more %}<a class="button" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ path | urlquote }}&q={{ query | urlquote }}&page={{ page + 1 }}">下一页 →</a>{% endif %}
+  </div>
+</section>
+{% endblock %}

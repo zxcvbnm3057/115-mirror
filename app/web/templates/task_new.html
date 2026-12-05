@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}新建任务 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>新建备份任务</h1><p class="muted">每个任务绑定一个 ZFS Dataset 和一个独立仓库；创建后源与目标不可更改。</p></div><a class="button" href="/tasks">返回</a></div>
+{% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+{% if zfs_problem %}<div class="flash warn">ZFS 检查：{{ zfs_problem }}</div>{% endif %}
+<section class="panel narrow">
+<form method="post" action="/tasks/new" class="stack">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <div class="grid2">
+    <label>任务名称<input name="name" value="{{ form.name or '' }}" placeholder="例如 tank-photos"></label>
+    <label>源 Dataset *<input name="dataset" value="{{ form.dataset or '' }}" placeholder="tank/data" required></label>
+  </div>
+  <label>源子目录（相对 Dataset 根；留空表示整个 Dataset）<input name="source_subdir" value="{{ form.source_subdir or '' }}" placeholder="photos/2026"></label>
+  <div class="grid2">
+    <label>115 仓库根目录 ID *<input name="remote_root_id" value="{{ form.remote_root_id or '' }}" placeholder="数字文件夹 ID" required></label>
+    <label>远端保留上限（空 = 保留全部）<input name="max_remote_snapshots" type="number" min="1" value="{{ form.max_remote_snapshots or '' }}"></label>
+  </div>
+  <div class="grid2">
+    <label>cron 计划（UTC 或固定偏移）<input name="schedule_cron" value="{{ form.schedule_cron or '' }}" placeholder="0 3 * * *"></label>
+    <label>UTC 偏移（分钟，+480 = 北京时间）<input name="schedule_utc_offset_minutes" type="number" value="{{ form.schedule_utc_offset_minutes if form.schedule_utc_offset_minutes is defined else 0 }}"></label>
+  </div>
+  <div class="grid2">
+    <label>全量 Hash 校验周期（天）<input name="full_hash_interval_days" type="number" min="0" value="{{ form.full_hash_interval_days if form.full_hash_interval_days is defined else 30 }}"></label>
+    <label>并发数<input name="concurrency" type="number" min="1" value="{{ form.concurrency if form.concurrency is defined else 1 }}"></label>
+  </div>
+  <div class="grid2">
+    <label class="check"><input type="checkbox" name="split_enabled" value="yes" {% if form.split_enabled == 'yes' %}checked{% endif %}> 启用大文件打散</label>
+    <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes" {% if form.pack_small_files_enabled == 'yes' %}checked{% endif %}> 启用小文件合包</label>
+  </div>
+  <div class="grid2">
+    <label>逻辑块上限（字节，0=默认）<input type="number" name="logical_block_max_bytes" min="0" value="{{ form.logical_block_max_bytes or 0 }}"></label>
+    <label>小文件上限（密文字节，0=默认）<input type="number" name="small_file_max_bytes" min="0" value="{{ form.small_file_max_bytes or 0 }}"></label>
+  </div>
+  <label>备注<textarea name="notes" rows="2">{{ form.notes or '' }}</textarea></label>
+  <p class="muted small">系统会读取 Dataset GUID、验证 115 根目录身份，并创建 objects/manifests/catalogs/database-backups 目录。同名重建的 Dataset 视为不同来源。</p>
+  <button class="primary" type="submit">创建任务与仓库</button>
+</form>
+</section>
+{% endblock %}

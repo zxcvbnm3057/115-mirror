@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}登录 · NAS 115 Backup{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <div class="auth-head">
+    <div class="logo">🛡️</div>
+    <h1>管理员登录</h1>
+    <p>单用户管理控制台。凭据加盐哈希存储，登录失败受锁定策略保护。</p>
+  </div>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post" action="/login" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="next" value="{{ next_path }}">
+    <label>用户名
+      <input name="username" autocomplete="username" required autofocus>
+    </label>
+    <label>密码
+      <input name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button class="primary wide" type="submit">登录</button>
+  </form>
+  <p class="muted small">没有管理员？首次部署会进入初始化页面。</p>
+</section>
+{% endblock %}

@@ -1,0 +1,2 @@
+mknod: /home/dsh/projects/115/.zfsbox/rootdir/test-dev-null: Operation not permitted
+E: Cannot install into target '/home/dsh/projects/115/.zfsbox/rootdir' mounted with noexec or nodev

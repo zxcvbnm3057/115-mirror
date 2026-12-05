@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}备份任务 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>备份任务</h1><p class="muted">源 Dataset、远端目录与任务身份创建后固定，更换需新建任务。</p></div>
+  <a class="button" href="/tasks/new">＋ 新建任务</a>
+</div>
+<section class="panel">
+{% if rows %}
+<div class="table-wrap"><table>
+  <thead><tr><th>任务</th><th>目标</th><th>状态</th><th>计划</th><th>保留上限</th><th>快照</th><th>最近任务</th><th>操作</th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><a href="/tasks/{{ row.record.repo_id }}">{{ row.record.name }}</a><br><small class="muted">{{ row.record.dataset }}</small></td>
+      <td><code>{{ row.record.remote_root_name or row.record.remote_root_id }}</code><br><small class="muted">id {{ row.record.remote_root_id }}</small></td>
+      <td><span class="badge {{ row.record.status | lower }}">{{ row.record.status }}</span></td>
+      <td><code>{{ row.record.schedule_cron or '未设置' }}</code><br><small class="muted">{{ row.record.schedule_utc_offset_minutes | offsetformat }}</small></td>
+      <td>{{ row.record.max_remote_snapshots or '全部' }}</td>
+      <td>{{ row.snapshots }} / 远端 {{ row.remote_points }}</td>
+      <td>{% if row.last_task %}<span class="badge {{ row.last_task.status | lower }}">{{ row.last_task.status }}</span><br><small class="muted">{{ row.last_task.started_at_ns | dtformat }}</small>{% else %}-{% endif %}</td>
+      <td class="actions">
+        <a class="button tiny" href="/tasks/{{ row.record.repo_id }}">管理</a>
+        {% if row.record.status == 'ACTIVE' %}
+        <form method="post" action="/tasks/{{ row.record.repo_id }}/action" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup">
+          <button class="button tiny primary" type="submit">立即备份</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% if row.error %}<tr><td colspan="8" class="error-text small">{{ row.error }}</td></tr>{% endif %}
+  {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p class="muted">还没有任务。</p>
+{% endif %}
+</section>
+{% endblock %}

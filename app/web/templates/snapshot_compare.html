@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}比较快照 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>比较两个快照</h1><p class="muted">比较两侧完整逻辑视图，支持非相邻恢复点。</p></div><a class="button" href="/snapshots?repo={{ repo_id }}">返回</a></div>
+<form method="get" action="/snapshots/{{ repo_id }}/compare" class="panel inline-form">
+  <label>旧侧<select name="left">{% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == left %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }}</option>{% endfor %}</select></label>
+  <label>新侧<select name="right">{% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == right %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }}</option>{% endfor %}</select></label>
+  <label>路径前缀<input name="prefix" value="{{ prefix }}" placeholder="/photos"></label>
+  <button class="button" type="submit">比较</button>
+</form>
+<section class="panel">
+  <div class="summary-row">
+    {% for name, count in result.counts.items() %}<span class="badge">{{ name }}: {{ count }}</span>{% endfor %}
+    <span class="muted">总计 {{ result.total }}</span>
+  </div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>路径</th><th>变化</th><th>旧侧</th><th>新侧</th><th>大小</th><th></th></tr></thead>
+    <tbody>
+    {% for item in result.items %}
+      {% set oldc = content_meta.get(item.left.entry_version_id) if item.left else None %}
+      {% set newc = content_meta.get(item.right.entry_version_id) if item.right else None %}
+      <tr>
+        <td>{{ item.path | display_path }}</td>
+        <td><span class="badge {{ item.classification | lower }}">{{ item.classification }}</span></td>
+        <td class="small">{{ item.left.entry_type if item.left else '—' }}{% if oldc %}<br><code class="tiny">{{ oldc.plaintext_sha1[:12] }}…</code>{% endif %}</td>
+        <td class="small">{{ item.right.entry_type if item.right else '—' }}{% if newc %}<br><code class="tiny">{{ newc.plaintext_sha1[:12] }}…</code>{% endif %}</td>
+        <td>{% if oldc %}{{ oldc.plaintext_size | sizeformat }}{% elif newc %}{{ newc.plaintext_size | sizeformat }}{% else %}-{% endif %}</td>
+        <td>{% if item.left and item.left.entry_type == 'FILE' and oldc %}<a class="button tiny" href="/restore/download?repo={{ repo_id }}&snapshot={{ left }}&path={{ item.path | display_path | urlquote }}">下载旧侧</a>{% endif %}</td>
+      </tr>
+    {% else %}<tr><td colspan="6" class="muted">没有差异。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <div class="pager">
+    {% if page > 1 %}<a class="button" href="/snapshots/{{ repo_id }}/compare?left={{ left }}&right={{ right }}&prefix={{ prefix | urlquote }}&page={{ page - 1 }}">← 上一页</a>{% endif %}
+    <span class="muted">第 {{ page }} 页</span>
+    {% if has_more %}<a class="button" href="/snapshots/{{ repo_id }}/compare?left={{ left }}&right={{ right }}&prefix={{ prefix | urlquote }}&page={{ page + 1 }}">下一页 →</a>{% endif %}
+  </div>
+</section>
+{% endblock %}

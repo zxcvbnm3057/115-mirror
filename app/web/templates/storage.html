@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}存储 · NAS 115 Backup{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>存储</h1><p class="muted">115 配额、对象占用、索引与 GC 状态。</p></div></div>
+<div class="stat-grid">
+  <div class="stat"><span>115 总空间</span><strong>{{ quota.total_bytes | sizeformat if quota else '-' }}</strong></div>
+  <div class="stat"><span>115 已用</span><strong>{{ quota.used_bytes | sizeformat if quota else '-' }}</strong></div>
+  <div class="stat"><span>115 剩余</span><strong>{{ quota.remain_bytes | sizeformat if quota else '-' }}</strong></div>
+  <div class="stat"><span>本地磁盘剩余</span><strong>{{ disk.free | sizeformat if disk else '-' }}</strong></div>
+</div>
+{% for row in rows %}
+<section class="panel">
+  <h2>{{ row.record.name }} <span class="badge {{ row.record.status | lower }}">{{ row.record.status }}</span></h2>
+  {% if row.error %}<div class="flash err">{{ row.error }}</div>{% else %}
+  <div class="summary-row">
+    <span>对象 {{ row.stats.object_count }}</span>
+    <span>加密数据 {{ row.stats.object_bytes | sizeformat }}</span>
+    <span>逻辑快照 {{ row.stats.snapshot_count }}</span>
+    <span>路径 {{ row.stats.path_count }}</span>
+    {% if row.catalog %}<span>当前代次 {{ row.catalog.generation }} · 恢复点 {{ row.catalog.recovery_points }} · SQLite 副本 {{ row.catalog.sqlite_backup_size | sizeformat }}</span>{% endif %}
+    <span>GC 候选 {{ row.gc | length }}</span>
+  </div>
+  {% if row.catalog_error %}<p class="error-text small">{{ row.catalog_error }}</p>{% endif %}
+  <div class="table-wrap"><table class="tiny-table"><thead><tr><th>对象</th><th>类型</th><th>大小</th><th>密文 SHA1</th><th>远端文件 ID</th></tr></thead><tbody>
+    {% for o in row.objects %}<tr><td><code class="tiny">{{ o.object_id }}</code></td><td>{{ o.object_kind }}</td><td>{{ o.ciphertext_size | sizeformat }}</td><td><code class="tiny">{{ o.ciphertext_sha1[:16] }}…</code></td><td>{{ o.remote_file_id or '-' }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <div class="button-row">
+    <form method="post" action="/snapshots/{{ row.record.repo_id }}/verify" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">校验远端</button></form>
+    <a class="button" href="/snapshots?repo={{ row.record.repo_id }}">快照管理</a>
+  </div>
+  <p class="muted small">无跨文件去重且重命名按重传处理，长期存储放大系数需纳入成本评估。</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}{{ record.name }} · 备份任务{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>{{ record.name }} <span class="badge {{ record.status | lower }}">{{ record.status }}</span></h1>
+    <p class="muted"><code>{{ record.dataset }}</code>{% if record.source_subdir %} / {{ record.source_subdir }}{% endif %} → 115 <code>{{ record.remote_root_id }}</code></p></div>
+  <a class="button" href="/tasks">返回列表</a>
+</div>
+{% if job %}<div class="flash ok">当前任务：{{ job.kind }} · {{ job.phase }} · {{ job.message }}</div>{% endif %}
+
+<div class="stat-grid">
+  <div class="stat"><span>逻辑快照</span><strong>{{ stats.snapshot_count }}</strong></div>
+  <div class="stat"><span>路径记录</span><strong>{{ stats.path_count }}</strong></div>
+  <div class="stat"><span>对象</span><strong>{{ stats.object_count }}</strong></div>
+  <div class="stat"><span>对象字节</span><strong>{{ stats.object_bytes | sizeformat }}</strong></div>
+  <div class="stat"><span>远端代次</span><strong>{{ remote_status.generation if remote_status else '-' }}</strong></div>
+  <div class="stat"><span>远端恢复点</span><strong>{{ remote_status.recovery_points if remote_status else '-' }}</strong></div>
+</div>
+{% if remote_error %}<div class="flash warn">远端目录不可用：{{ remote_error }}</div>{% endif %}
+
+<div class="two-col">
+  <section class="panel">
+    <h2>任务操作</h2>
+    <div class="button-row">
+      {% if record.status == 'ACTIVE' %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">立即备份</button></form>
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="disable"><button class="button" type="submit">禁用任务</button></form>
+      {% elif record.status == 'DISABLED' %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="enable"><button class="button" type="submit">启用任务</button></form>
+      {% endif %}
+      {% if record.status != 'RETIRED' %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline" data-confirm="退役会停止调度并释放仅属于本任务的本地快照；已提交远端数据保留。确定继续？">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="retire"><input type="hidden" name="confirm" value="yes">
+        <button class="danger" type="submit">退役任务</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/repair" class="inline" data-confirm="从当前已提交目录索引的 SQLite 副本修复本地索引并原子切换？">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">修复 SQLite 并接续</button>
+      </form>
+    </div>
+    <p class="muted small">“立即备份/暂停/取消”调用备份执行引擎钩子；本构建未包含扫描与加密执行器。快照合并、GC、远端校验与索引修复可直接使用。</p>
+    <h3>定时与保留</h3>
+    <form method="post" action="/tasks/{{ record.repo_id }}/settings" class="stack compact">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="grid2">
+        <label>cron<input name="schedule_cron" value="{{ record.schedule_cron }}"></label>
+        <label>UTC 偏移分钟<input type="number" name="schedule_utc_offset_minutes" value="{{ record.schedule_utc_offset_minutes }}"></label>
+      </div>
+      <div class="grid2">
+        <label>远端保留上限<input type="number" min="1" name="max_remote_snapshots" value="{{ record.max_remote_snapshots if record.max_remote_snapshots is not none else '' }}"></label>
+        <label>全量校验周期（天）<input type="number" min="0" name="full_hash_interval_days" value="{{ record.full_hash_interval_days }}"></label>
+      </div>
+      <label>并发数<input type="number" min="1" name="concurrency" value="{{ record.concurrency }}"></label>
+      <div class="grid2">
+        <label class="check"><input type="checkbox" name="split_enabled" value="yes"> 启用大文件打散</label>
+        <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes"> 启用小文件合包</label>
+      </div>
+      <div class="grid2">
+        <label>逻辑块上限（字节，0=默认）<input type="number" min="0" name="logical_block_max_bytes" value="0"></label>
+        <label>小文件上限（密文字节，0=默认）<input type="number" min="0" name="small_file_max_bytes" value="0"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认调低云端保留数量（立即触发合并）</label>
+      <button class="primary" type="submit">保存配置</button>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>身份与环境</h2>
+    <dl class="kv">
+      <dt>仓库 ID</dt><dd><code>{{ record.repo_id }}</code></dd>
+      <dt>任务 ID</dt><dd><code>{{ record.task_id }}</code></dd>
+      <dt>Dataset GUID</dt><dd><code>{{ record.source_dataset_guid }}</code></dd>
+      <dt>115 根目录</dt><dd>{{ record.remote_root_name or '-' }} (<code>{{ record.remote_root_id }}</code>)</dd>
+      <dt>索引库</dt><dd><code class="tiny">{{ record.db_path }}</code></dd>
+      <dt>ZFS</dt><dd>{% if zfs_environment %}v{{ zfs_environment.zfs_version }} · {{ '正常' if zfs_environment.ok else '异常' }}<br><small class="muted">{{ zfs_environment.problems | join('; ') }}</small>{% else %}-{% endif %}</dd>
+      <dt>远端状态</dt><dd>{% if remote_status %}generation {{ remote_status.generation }} · {{ remote_status.catalog_sha1[:12] }}…{% else %}-{% endif %}</dd>
+    </dl>
+    {% if commits %}<h3>提交记录</h3><div class="table-wrap"><table class="tiny-table"><thead><tr><th>代次</th><th>提交</th><th>发布</th><th>切库</th></tr></thead><tbody>
+      {% for c in commits %}<tr><td>{{ c.generation }}</td><td><code class="tiny">{{ c.commit_id[:10] }}…</code></td><td>{{ c.publish_state }}</td><td>{{ c.index_switch_state }}</td></tr>{% endfor %}
+    </tbody></table></div>{% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>逻辑快照</h2>
+  {% if snapshots %}
+  <div class="table-wrap"><table><thead><tr><th>#</th><th>快照 ID</th><th>类型</th><th>源 ZFS 时间</th><th>ZFS GUID</th><th>父快照</th><th></th></tr></thead><tbody>
+    {% for s in snapshots %}<tr><td>{{ s.commit_order }}</td><td><code>{{ s.snapshot_id }}</code></td><td>{{ s.snapshot_type }}</td><td>{{ s.source_created_at_ns | dtformat }}</td><td><code class="tiny">{{ s.source_snapshot_guid }}</code></td><td>{{ s.parent_snapshot_id or '-' }}</td><td><a href="/snapshots/{{ record.repo_id }}/browse?snapshot_id={{ s.snapshot_id }}">浏览</a></td></tr>{% endfor %}
+  </tbody></table></div>
+  {% else %}<p class="muted">还没有已提交的逻辑快照。</p>{% endif %}
+</section>
+
+<section class="panel">
+  <h2>任务账本</h2>
+  {% if ledger_tasks %}
+  <div class="table-wrap"><table><thead><tr><th>任务</th><th>类型</th><th>阶段</th><th>状态</th><th>开始</th><th>结束</th><th>错误</th></tr></thead><tbody>
+    {% for t in ledger_tasks %}<tr><td><code class="tiny">{{ t.task_id }}</code></td><td>{{ t.task_type }}</td><td>{{ t.phase }}</td><td>{{ t.status }}</td><td>{{ t.started_at_ns | dtformat }}</td><td>{{ t.finished_at_ns | dtformat }}</td><td class="error-text small">{{ t.error_message or '' }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% else %}<p class="muted">账本为空。</p>{% endif %}
+</section>
+{% endblock %}
