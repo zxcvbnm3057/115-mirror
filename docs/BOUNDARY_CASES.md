@@ -231,7 +231,7 @@ zpool create ... 512M img -> The ZFS modules are not loaded
 | ZFS-15 | 路径越界/符号链接逃逸 | ✅ | `test_...symlink_escape` |
 | ZFS-16 | 设备/工具/Dataset 不可用 | ✅ | `test_check_environment_*` |
 | ZFS-17 | Mock 完整 CLI 语义 | ✅ | 18 项 `test_zfs_mock.py` |
-| ZFS-18 | 真实 OpenZFS 2.3.x 命令/ioctl | ❌ | 容器无 `/dev/zfs`/模块 |
+| ZFS-18 | 真实 OpenZFS 命令 | ✅ 部分 | zfsbox SSH 命令/快照/hold/diff 通过；真实宿主 ioctl 与生产 TrueNAS 未验 |
 | ZFS-19 | 真实 `zfs hold` 标签与其他 hold 共存 | ❌ | 只有 Mock/命令构造测试 |
 | ZFS-20 | 容器重启后同一快照可读 | ❌ | 需真实部署 |
 | ZFS-21 | 真实 `zfs diff` 的硬链接/重命名/转义 | ❌ | 解析器有合成/Mock 输出，未接真实 OpenZFS |
@@ -330,7 +330,7 @@ zpool create ... 512M img -> The ZFS modules are not loaded
 | WEB-15 | 旧侧文件下载入口 | ✅ 部分 | 链接存在；真实解密器未配置 |
 | WEB-16 | 单文件明文下载 | ✅ 部分 | FakeContentReader 测试；真实加密模块未交付 |
 | WEB-17 | 目录/整份恢复 | ✅ | `RestoreExecutor`、`/restore/run`、pause/resume/cancel、流式解密已实现 |
-| WEB-18 | 115 凭据保存/刷新/授权回调 | ✅ 部分 | 页面/代码；真实 OAuth 网页流程未测 |
+| WEB-18 | 115 凭据保存/刷新/导入 | ✅ | 真实浏览器 token 导入/刷新入口验证；OAuth 网页授权回调未测 |
 | WEB-19 | 保留策略修改/合并/GC/校验后台任务 | ✅ 部分 | 操作路由；后台任务结果未逐项 Web 测试 |
 | WEB-20 | 修复 SQLite 后台任务 | ✅ 部分 | 服务方法测试；Web 路由未测 |
 | WEB-21 | 运行状态轮询前端 | ❌ | 无浏览器/JS 自动化 |
