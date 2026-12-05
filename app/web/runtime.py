@@ -50,6 +50,7 @@ class RuntimeStore:
         logging_raw = (
             raw.get("logging") if isinstance(raw.get("logging"), dict) else {}
         )
+        web_raw = raw.get("web") if isinstance(raw.get("web"), dict) else {}
         cloud = settings.cloud115
         if cloud_raw.get("app_id"):
             cloud = replace(cloud, app_id=str(cloud_raw["app_id"]))
@@ -128,6 +129,33 @@ class RuntimeStore:
                 logging_settings,
                 level=str(logging_raw["level"]).upper(),
             )
+        web = settings.web
+        for key in (
+            "session_cookie",
+            "session_ttl_seconds",
+            "login_max_attempts",
+            "login_window_seconds",
+            "lockout_seconds",
+            "secure_cookies",
+            "trust_proxy_headers",
+            "max_request_bytes",
+        ):
+            if key not in web_raw:
+                continue
+            value = web_raw[key]
+            if key in {"secure_cookies", "trust_proxy_headers"}:
+                value = bool(value)
+            elif key in {
+                "session_ttl_seconds",
+                "login_max_attempts",
+                "login_window_seconds",
+                "lockout_seconds",
+                "max_request_bytes",
+            }:
+                value = int(value)
+            else:
+                value = str(value or "")
+            web = replace(web, **{key: value})
         return replace(
             settings,
             cloud115=cloud,
@@ -135,6 +163,7 @@ class RuntimeStore:
             alerts=alerts,
             resources=resources,
             logging=logging_settings,
+            web=web,
         )
 
     def save_115(
@@ -253,6 +282,36 @@ class RuntimeStore:
             if key in values and int(values[key]) < 1:
                 raise ValidationError(f"{key} must be positive")
         self._patch("resources", dict(values))
+
+    def save_web(self, **values: Any) -> None:
+        allowed = {
+            "session_cookie",
+            "session_ttl_seconds",
+            "login_max_attempts",
+            "login_window_seconds",
+            "lockout_seconds",
+            "secure_cookies",
+            "trust_proxy_headers",
+            "max_request_bytes",
+        }
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValidationError(f"unknown web settings: {sorted(unknown)}")
+        cookie = str(values.get("session_cookie", "") or "").strip()
+        if cookie:
+            values["session_cookie"] = cookie
+        else:
+            values.pop("session_cookie", None)
+        for key in (
+            "session_ttl_seconds",
+            "login_max_attempts",
+            "login_window_seconds",
+            "lockout_seconds",
+            "max_request_bytes",
+        ):
+            if key in values and int(values[key]) < 1:
+                raise ValidationError(f"{key} must be positive")
+        self._patch("web", dict(values))
 
     def save_logging(self, *, level: str) -> None:
         normalized = (level or "INFO").upper()
@@ -375,6 +434,32 @@ class RuntimeStore:
                 "redirect_uri": cloud.get("redirect_uri", ""),
             },
             "retention": raw.get("retention", {}),
+            "web": {
+                "session_cookie": raw.get("web", {}).get("session_cookie", "nasb_session")
+                if isinstance(raw.get("web"), dict)
+                else "nasb_session",
+                "session_ttl_seconds": raw.get("web", {}).get("session_ttl_seconds", 43200)
+                if isinstance(raw.get("web"), dict)
+                else 43200,
+                "login_max_attempts": raw.get("web", {}).get("login_max_attempts", 5)
+                if isinstance(raw.get("web"), dict)
+                else 5,
+                "login_window_seconds": raw.get("web", {}).get("login_window_seconds", 900)
+                if isinstance(raw.get("web"), dict)
+                else 900,
+                "lockout_seconds": raw.get("web", {}).get("lockout_seconds", 900)
+                if isinstance(raw.get("web"), dict)
+                else 900,
+                "secure_cookies": raw.get("web", {}).get("secure_cookies", False)
+                if isinstance(raw.get("web"), dict)
+                else False,
+                "trust_proxy_headers": raw.get("web", {}).get("trust_proxy_headers", False)
+                if isinstance(raw.get("web"), dict)
+                else False,
+                "max_request_bytes": raw.get("web", {}).get("max_request_bytes", 2097152)
+                if isinstance(raw.get("web"), dict)
+                else 2097152,
+            },
             "alerts": {
                 "webhook_url": alerts.get("webhook_url", ""),
                 "smtp_enabled": bool(alerts.get("smtp_enabled", False)),

@@ -115,6 +115,12 @@ def create_app(
     async def gate(request: Request, call_next):
         ctx: AppContext = request.app.state.context
         current = ctx.effective_settings()
+        auth.configure(
+            session_ttl_seconds=current.web.session_ttl_seconds,
+            max_login_attempts=current.web.login_max_attempts,
+            login_window_seconds=current.web.login_window_seconds,
+            lockout_seconds=current.web.lockout_seconds,
+        )
         cookie_name = current.web.session_cookie or SESSION_COOKIE_DEFAULT
         token = request.cookies.get(cookie_name, "")
         session = auth.get_session(token) if token else None

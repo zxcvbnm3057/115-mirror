@@ -17,7 +17,7 @@
 最近验证：
 
 ```text
-离线全量：290 passed, 1 skipped, 110.60s
+离线全量：290 passed, 1 skipped, 115.46s
 真实 115 备份/恢复：9 passed, 411.09s
 真实 115 远端索引链路：2 passed, 111.18s
 zfsbox 真实 ZFS 命令：1 passed, 139.38s
@@ -315,20 +315,20 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 
 ## 16. 部署配置核对
 
-### Compose 只暴露 Web 访问参数
+### Compose 只暴露两个进入 Web 的参数
 
 ```bash
-NASB_WEB_PUBLISH_ADDR
-NASB_WEB_PORT
-NASB_WEB_SECURE_COOKIES
-NASB_WEB_TRUST_PROXY_HEADERS
-NASB_WEB_SESSION_COOKIE
-NASB_WEB_SESSION_TTL_SECONDS
-NASB_WEB_LOGIN_MAX_ATTEMPTS
-NASB_WEB_LOGIN_WINDOW_SECONDS
-NASB_WEB_LOCKOUT_SECONDS
-NASB_WEB_MAX_REQUEST_BYTES
+NASB_WEB_PUBLISH_ADDR=127.0.0.1
+NASB_WEB_PORT=8787
 ```
+
+Compose 不再向容器传应用环境变量。以下均在 Web `/settings` 配置：
+
+- 会话 Cookie 名、会话有效期
+- 登录失败上限/窗口/锁定
+- Secure Cookie、信任代理头
+- 请求体上限
+- 115、ZFS 任务、保留策略、资源/日志、告警、密钥、cron、打散/合包
 
 目录结构固定：
 
@@ -339,7 +339,7 @@ NASB_WEB_MAX_REQUEST_BYTES
 /restore       # 恢复目标
 ```
 
-容器内 Web 监听 `0.0.0.0`，端口由 Compose 的 `NASB_WEB_PORT` 传入 `serve --port`。其他配置（115、ZFS 任务、保留、资源、日志、告警、密钥、cron、打散合包）在 Web 控制台配置。
+容器内 Web 监听 `0.0.0.0`，端口由 Compose 的 `NASB_WEB_PORT` 传给 `serve --port`。
 
 ### 生产部署前必须确认
 

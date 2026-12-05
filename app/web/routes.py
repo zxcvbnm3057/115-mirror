@@ -1206,6 +1206,45 @@ async def settings_reconcile_all(
     )
 
 
+@router.post("/settings/web")
+async def settings_web(
+    request: Request,
+    session_cookie: str = Form("nasb_session"),
+    session_ttl_seconds: int = Form(43200),
+    login_max_attempts: int = Form(5),
+    login_window_seconds: int = Form(900),
+    lockout_seconds: int = Form(900),
+    secure_cookies: str = Form(""),
+    trust_proxy_headers: str = Form(""),
+    max_request_bytes: int = Form(2 * 1024 * 1024),
+    csrf_token: str = Form(""),
+):
+    check_csrf(request, csrf_token)
+    ctx = context(request)
+    ctx.runtime.save_web(
+        session_cookie=session_cookie,
+        session_ttl_seconds=session_ttl_seconds,
+        login_max_attempts=login_max_attempts,
+        login_window_seconds=login_window_seconds,
+        lockout_seconds=lockout_seconds,
+        secure_cookies=secure_cookies == "yes",
+        trust_proxy_headers=trust_proxy_headers == "yes",
+        max_request_bytes=max_request_bytes,
+    )
+    request.app.state.auth.configure(
+        session_ttl_seconds=session_ttl_seconds,
+        max_login_attempts=login_max_attempts,
+        login_window_seconds=login_window_seconds,
+        lockout_seconds=lockout_seconds,
+    )
+    ctx.audit.record(
+        "settings.web",
+        details={"session_ttl_seconds": session_ttl_seconds, "secure_cookies": secure_cookies == "yes"},
+        client_ip=client_ip(request),
+    )
+    return RedirectResponse("/settings?msg=web+security+settings+updated", status_code=303)
+
+
 @router.post("/settings/runtime")
 async def settings_runtime(
     request: Request,

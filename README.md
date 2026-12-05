@@ -257,24 +257,20 @@ docker compose build
 docker compose up -d
 ```
 
-Compose 只从环境读取网络控制台的关键访问参数；115 凭据、仓库、ZFS Dataset、保留策略、资源/日志、告警、密钥和 cron 均在 Web `/settings` 或任务设置页配置。
+Compose 只保留两个用于进入 Web 控制台的变量；115 凭据、仓库、ZFS Dataset、保留策略、资源/日志、会话安全、告警、密钥和 cron 均在 Web `/settings` 或任务设置页配置。
 
 ```bash
 cp .env.example .env
-# 编辑 .env：NASB_WEB_PUBLISH_ADDR、NASB_WEB_PORT、Secure Cookie/代理头等
+# 编辑 .env：NASB_WEB_PUBLISH_ADDR、NASB_WEB_PORT
 docker compose up -d
 ```
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
 | `NASB_WEB_PUBLISH_ADDR` | `127.0.0.1` | 宿主机发布地址；仅受信任管理网络改为 `0.0.0.0` |
-| `NASB_WEB_PORT` | `8787` | 容器/发布端口 |
-| `NASB_WEB_SECURE_COOKIES` | `false` | HTTPS 反代后设为 `true` |
-| `NASB_WEB_TRUST_PROXY_HEADERS` | `false` | 仅在可信反代覆盖 `X-Forwarded-For` 时启用 |
-| `NASB_WEB_SESSION_COOKIE` | `nasb_session` | 会话 Cookie 名 |
-| `NASB_WEB_SESSION_TTL_SECONDS` | `43200` | 管理会话有效期 |
-| `NASB_WEB_LOGIN_MAX_ATTEMPTS` / `..._WINDOW_SECONDS` / `..._LOCKOUT_SECONDS` | `5` / `900` / `900` | 登录锁定策略 |
-| `NASB_WEB_MAX_REQUEST_BYTES` | `2097152` | Web 请求体上限 |
+| `NASB_WEB_PORT` | `8787` | 宿主机/容器发布端口 |
+
+Compose 不再传入应用环境变量。会话 Cookie、会话有效期、登录失败锁定、Secure Cookie、代理头、请求体上限均在 Web `/settings` 的“Web 会话与访问安全”中配置。
 
 容器内监听地址固定为 `0.0.0.0`，数据目录固定为 `/config/data`；Compose 只暴露 `./config` 与 `./data` 挂载。备份计划、资源、日志、115、告警、密钥等均可在 Web `/settings`/任务页配置。
 

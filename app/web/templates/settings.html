@@ -79,6 +79,27 @@
 
 <div class="two-col">
 <section class="panel">
+  <h2>Web 会话与访问安全</h2>
+  <form method="post" action="/settings/web" class="stack compact">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid2">
+      <label>会话 Cookie 名<input name="session_cookie" value="{{ runtime_settings.web.session_cookie }}"></label>
+      <label>会话有效期（秒）<input type="number" min="60" name="session_ttl_seconds" value="{{ runtime_settings.web.session_ttl_seconds }}"></label>
+    </div>
+    <div class="grid2">
+      <label>登录失败上限<input type="number" min="1" name="login_max_attempts" value="{{ runtime_settings.web.login_max_attempts }}"></label>
+      <label>失败计数窗口（秒）<input type="number" min="1" name="login_window_seconds" value="{{ runtime_settings.web.login_window_seconds }}"></label>
+    </div>
+    <div class="grid2">
+      <label>锁定时间（秒）<input type="number" min="1" name="lockout_seconds" value="{{ runtime_settings.web.lockout_seconds }}"></label>
+      <label>请求体上限（字节）<input type="number" min="1024" name="max_request_bytes" value="{{ runtime_settings.web.max_request_bytes }}"></label>
+    </div>
+    <div class="grid2">
+      <label class="check"><input type="checkbox" name="secure_cookies" value="yes" {% if runtime_settings.web.secure_cookies %}checked{% endif %}> Secure Cookie（仅 HTTPS）</label>
+      <label class="check"><input type="checkbox" name="trust_proxy_headers" value="yes" {% if runtime_settings.web.trust_proxy_headers %}checked{% endif %}> 信任反向代理头</label>
+    </div>
+    <button class="primary" type="submit">保存 Web 安全设置</button>
+  </form>
   <h2>资源与日志</h2>
   <form method="post" action="/settings/runtime" class="stack compact">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

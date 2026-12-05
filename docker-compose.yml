@@ -9,7 +9,6 @@ services:
     devices:
       - /dev/zfs:/dev/zfs
     ports:
-      # Set NASB_WEB_PUBLISH_ADDR=0.0.0.0 only on a trusted management network.
       - "${NASB_WEB_PUBLISH_ADDR:-127.0.0.1}:${NASB_WEB_PORT:-8787}:${NASB_WEB_PORT:-8787}"
     volumes:
       - ./config:/config
@@ -18,18 +17,6 @@ services:
       # Example TrueNAS paths; adjust to your datasets.
       - /mnt/tank/photos:/source/photos:ro
       - /mnt/tank/restore:/restore
-    environment:
-      # Only network-console access parameters are deployment-level.  All other
-      # settings (115, repositories, retention, resources, alerts, keys,
-      # schedules) are managed in the Web console.
-      NASB_WEB_SESSION_COOKIE: ${NASB_WEB_SESSION_COOKIE:-nasb_session}
-      NASB_WEB_SESSION_TTL_SECONDS: ${NASB_WEB_SESSION_TTL_SECONDS:-43200}
-      NASB_WEB_LOGIN_MAX_ATTEMPTS: ${NASB_WEB_LOGIN_MAX_ATTEMPTS:-5}
-      NASB_WEB_LOGIN_WINDOW_SECONDS: ${NASB_WEB_LOGIN_WINDOW_SECONDS:-900}
-      NASB_WEB_LOCKOUT_SECONDS: ${NASB_WEB_LOCKOUT_SECONDS:-900}
-      NASB_WEB_SECURE_COOKIES: ${NASB_WEB_SECURE_COOKIES:-false}
-      NASB_WEB_TRUST_PROXY_HEADERS: ${NASB_WEB_TRUST_PROXY_HEADERS:-false}
-      NASB_WEB_MAX_REQUEST_BYTES: ${NASB_WEB_MAX_REQUEST_BYTES:-2097152}
     command:
       - --config
       - /config/config.toml

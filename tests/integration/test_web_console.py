@@ -307,6 +307,27 @@ def test_runtime_settings_are_editable_in_console(web):
     assert settings.resources.buffer_bytes == 2 * 1024 * 1024
     assert settings.resources.hash_interval_days == 14
     assert settings.logging.level == "DEBUG"
+    response = client.post(
+        "/settings/web",
+        data={
+            "session_cookie": "nasb_session",
+            "session_ttl_seconds": 3600,
+            "login_max_attempts": 4,
+            "login_window_seconds": 600,
+            "lockout_seconds": 120,
+            "secure_cookies": "",
+            "trust_proxy_headers": "",
+            "max_request_bytes": 1048576,
+            "csrf_token": csrf,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    settings = web["app"].state.context.effective_settings()
+    assert settings.web.session_ttl_seconds == 3600
+    assert settings.web.login_max_attempts == 4
+    assert settings.web.lockout_seconds == 120
+    assert web["app"].state.auth.session_ttl_seconds == 3600
 
 
 def test_recovery_pack_export_and_import_in_console(web):

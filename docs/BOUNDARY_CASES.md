@@ -24,7 +24,7 @@
 
 ```text
 PYTHONPATH=. python -m pytest -q
-290 passed, 1 skipped, 110.60s
+290 passed, 1 skipped, 115.46s
 ```
 
 `ruff check app tests`：通过。

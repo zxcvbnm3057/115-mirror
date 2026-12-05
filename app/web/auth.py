@@ -110,6 +110,19 @@ class AuthStore:
         self._clock = clock
         self._schema()
 
+    def configure(
+        self,
+        *,
+        session_ttl_seconds: int,
+        max_login_attempts: int,
+        login_window_seconds: int,
+        lockout_seconds: int,
+    ) -> None:
+        self.session_ttl_seconds = max(60, int(session_ttl_seconds))
+        self.max_login_attempts = max(1, int(max_login_attempts))
+        self.login_window_seconds = max(1, int(login_window_seconds))
+        self.lockout_seconds = max(0, int(lockout_seconds))
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
             self.path, timeout=10.0, isolation_level=None
