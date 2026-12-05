@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1195,3 +1196,77 @@ def test_snapshot_info_accepts_full_name() -> None:
     adapter.ensure_hold(info)
     assert runner.suffixes() == [("holds", "-H", "tank/data@s1")]
     adapter.create_snapshot("s2")
+
+
+def test_adaptive_snapshot_access_prefers_nfs_then_ssh_then_local(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    nfs = tmp_path / "nfs"
+    ssh = tmp_path / "ssh"
+    for root, marker in ((local, b"local"), (nfs, b"nfs"), (ssh, b"ssh")):
+        snap = root / ".zfs" / "snapshot" / "s1"
+        snap.mkdir(parents=True)
+        (snap / "file.txt").write_bytes(marker)
+    runner = FakeRunner().expect(
+        "get", "-H", "-o", "value", "snapdir", DATASET, stdout=b"hidden\n"
+    )
+    adapter = make_adapter(
+        runner,
+        mount_root=local,
+        snapshot_access="auto",
+        nfs_mount_root=nfs,
+        ssh_mount_root=ssh,
+    )
+    assert adapter.snapshot_mount_path("s1", subdir=b"file.txt").read_bytes() == b"nfs"
+
+    shutil.rmtree(nfs)
+    runner = FakeRunner().expect(
+        "get", "-H", "-o", "value", "snapdir", DATASET, stdout=b"hidden\n"
+    )
+    adapter = make_adapter(
+        runner,
+        mount_root=local,
+        snapshot_access="auto",
+        nfs_mount_root=nfs,
+        ssh_mount_root=ssh,
+    )
+    assert adapter.snapshot_mount_path("s1", subdir=b"file.txt").read_bytes() == b"ssh"
+
+    shutil.rmtree(ssh)
+    runner = FakeRunner().expect(
+        "get", "-H", "-o", "value", "snapdir", DATASET, stdout=b"hidden\n"
+    )
+    adapter = make_adapter(
+        runner,
+        mount_root=local,
+        snapshot_access="auto",
+        nfs_mount_root=nfs,
+        ssh_mount_root=ssh,
+    )
+    assert adapter.snapshot_mount_path("s1", subdir=b"file.txt").read_bytes() == b"local"
+
+
+def test_explicit_snapshot_access_requires_configured_mount(tmp_path: Path) -> None:
+    runner = FakeRunner().expect(
+        "get", "-H", "-o", "value", "snapdir", DATASET, stdout=b"hidden\n"
+    )
+    adapter = make_adapter(runner, snapshot_access="nfs")
+    with pytest.raises(ZfsEnvironmentError, match="nfs_mount_root"):
+        adapter.snapshot_mount_path("s1")
+
+
+def test_explicit_ssh_snapshot_access_uses_ssh_mount(tmp_path: Path) -> None:
+    ssh = tmp_path / "ssh"
+    snap = ssh / ".zfs" / "snapshot" / "s1"
+    snap.mkdir(parents=True)
+    (snap / "file.txt").write_bytes(b"ssh")
+    runner = FakeRunner().expect(
+        "get", "-H", "-o", "value", "snapdir", DATASET, stdout=b"hidden\n"
+    )
+    adapter = make_adapter(
+        runner,
+        mount_root=tmp_path / "local",
+        snapshot_access="ssh",
+        ssh_mount_root=ssh,
+        nfs_mount_root=tmp_path / "nfs",
+    )
+    assert adapter.snapshot_mount_path("s1", subdir=b"file.txt").read_bytes() == b"ssh"

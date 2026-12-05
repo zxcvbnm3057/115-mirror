@@ -24,7 +24,7 @@
 
 ```text
 PYTHONPATH=. python -m pytest -q
-290 passed, 1 skipped, 108.57s
+293 passed, 1 skipped, 107.37s
 ```
 
 `ruff check app tests`：通过。
@@ -33,7 +33,7 @@ PYTHONPATH=. python -m pytest -q
 
 | 测试文件 | 用例数 | 结果 |
 |---|---:|---|
-| tests/unit/test_zfs.py | 79 | ✅ |
+| tests/unit/test_zfs.py | 82 | ✅（含 3 项 NFS/SSH 自适应路径） |
 | tests/unit/test_zfs_mock.py | 18 | ✅ |
 | tests/unit/test_hasher.py | 28 | ✅ |
 | tests/unit/test_database_schema.py | 16 | ✅ |
@@ -61,7 +61,7 @@ PYTHONPATH=. python -m pytest -q
 | tests/unit/test_zfs_ssh_gate.py | 2 | ✅ |
 | tests/unit/test_config_env.py | 1 | ✅ |
 | tests/unit/test_smtp_alerts.py | 1 | ✅ |
-| **合计** | **290 + 1 skipped** | **全部通过** |
+| **合计** | **293 + 1 skipped** | **全部通过** |
 
 ### 1.2 Mock ZFS + 真实 115
 
@@ -232,6 +232,7 @@ zpool create ... 512M img -> The ZFS modules are not loaded
 | ZFS-16 | 设备/工具/Dataset 不可用 | ✅ | `test_check_environment_*` |
 | ZFS-17 | Mock 完整 CLI 语义 | ✅ | 18 项 `test_zfs_mock.py` |
 | ZFS-18 | 真实 OpenZFS 命令 | ✅ 部分 | zfsbox SSH 命令/快照/hold/diff 通过；真实宿主 ioctl 与生产 TrueNAS 未验 |
+| ZFS-19 | 本地/NFS/SSHFS 快照路径自适应 | ✅ | `snapshot_access=auto` 依次 NFS→SSHFS→local；3 项单测 |
 | ZFS-19 | 真实 `zfs hold` 标签与其他 hold 共存 | ❌ | 只有 Mock/命令构造测试 |
 | ZFS-20 | 容器重启后同一快照可读 | ❌ | 需真实部署 |
 | ZFS-21 | 真实 `zfs diff` 的硬链接/重命名/转义 | ❌ | 解析器有合成/Mock 输出，未接真实 OpenZFS |
@@ -383,7 +384,7 @@ zpool create ... 512M img -> The ZFS modules are not loaded
 
 ## 10. 结论
 
-- 六个模块的主路径、关键边界和异常分支已实现，离线回归 **290 项（另有 1 个需 ZFSBOX 环境的测试常规跳过）全部通过**。
+- 六个模块的主路径、关键边界和异常分支已实现，离线回归 **293 项（另有 1 个需 ZFSBOX 环境的测试常规跳过）全部通过**。
 - Mock ZFS + **真实 115**：远端快照链路 2 项通过，备份/恢复执行器 3 项通过；测试数据已清理。
 - 真实 OpenZFS 宿主、真实断电、创建时间/NFSv4 真机、115 配额/回收站和真实 NAS 百万文件压测未覆盖；按用户确认继续 Mock/合成验收。
 - 生产上线前至少需要补齐第 9 节第 1、4、5、6 项的真实宿主/规模/部署测试。

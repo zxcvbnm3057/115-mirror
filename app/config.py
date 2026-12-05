@@ -148,6 +148,9 @@ class ZfsSettings:
     command_timeout_seconds: float = 60.0
     snapdir_required: bool = True
     mount_root: Path | None = None
+    snapshot_access: str = "auto"  # auto | local | nfs | ssh
+    nfs_mount_root: Path | None = None
+    ssh_mount_root: Path | None = None
     mock: bool = False
     ssh_target: str = ""
     ssh_port: int = 22
@@ -256,6 +259,9 @@ class Settings:
                 "snapshot_prefix": self.zfs.snapshot_prefix,
                 "hold_tag": self.zfs.hold_tag,
                 "mock": self.zfs.mock,
+                "snapshot_access": self.zfs.snapshot_access,
+                "nfs_mount_root": str(self.zfs.nfs_mount_root) if self.zfs.nfs_mount_root else "",
+                "ssh_mount_root": str(self.zfs.ssh_mount_root) if self.zfs.ssh_mount_root else "",
                 "ssh_target": self.zfs.ssh_target,
                 "ssh_port": self.zfs.ssh_port,
             },
@@ -505,6 +511,17 @@ def load_settings(path: str | Path | None = None) -> Settings:
         ),
         snapdir_required=_bool(_get(zfs_raw, "snapdir_required", True), "zfs.snapdir_required"),
         mount_root=_path(mount_root_raw, base) if mount_root_raw else None,
+        snapshot_access=str(_get(zfs_raw, "snapshot_access", "auto")).lower(),
+        nfs_mount_root=(
+            _path(_get(zfs_raw, "nfs_mount_root", ""), base)
+            if _get(zfs_raw, "nfs_mount_root", "")
+            else None
+        ),
+        ssh_mount_root=(
+            _path(_get(zfs_raw, "ssh_mount_root", ""), base)
+            if _get(zfs_raw, "ssh_mount_root", "")
+            else None
+        ),
         mock=_bool(_get(zfs_raw, "mock", False), "zfs.mock"),
         ssh_target=str(_get(zfs_raw, "ssh_target", "")),
         ssh_port=_int(_get(zfs_raw, "ssh_port", 22), "zfs.ssh_port", 1),
@@ -522,6 +539,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
             _get(zfs_raw, "ssh_strict_host_key", True), "zfs.ssh_strict_host_key"
         ),
     )
+    if zfs.snapshot_access not in {"auto", "local", "nfs", "ssh"}:
+        raise ConfigError(
+            "zfs.snapshot_access must be one of auto, local, nfs, ssh"
+        )
 
     retention_raw = raw.get("retention", {})
     max_remote = retention_raw.get("max_remote_snapshots")

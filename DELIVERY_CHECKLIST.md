@@ -17,11 +17,11 @@
 最近验证：
 
 ```text
-离线全量（新测试容器）：290 passed, 1 skipped, 108.57s
+离线全量（新测试容器）：293 passed, 1 skipped, 107.37s
 真实 115 备份/恢复：9 passed, 411.09s
 真实 115 远端索引链路：2 passed, 111.18s
 zfsbox 真实 ZFS 命令：1 passed, 139.38s
-新测试容器完整 pytest：290 passed, 1 skipped, 108.57s
+新测试容器完整 pytest：293 passed, 1 skipped, 107.37s
 新测试容器完整真实链路：ok=true；first_files=5, first_uploaded=4, second_uploaded=1, restore_files=5, retention_points=1, integrity_checked=8
 真实 Chromium UI：18 项页面/表单/下载/退出全部通过
 SMTP 真实网关：应用 AlertService 测试发送成功
@@ -34,7 +34,7 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 项目 | 状态 | 证据/位置 |
 |---|---|---|
 | Python 服务代码 | ✅ | `app/` |
-| 单元/集成测试 | ✅ | `tests/`，290 passed |
+| 单元/集成测试 | ✅ | `tests/`，293 passed |
 | Dockerfile | ✅ | [Dockerfile](Dockerfile)；`docker build -t nasbackup:delivery .` 成功 |
 | Docker Compose | ✅ | [docker-compose.yml](docker-compose.yml)，`docker compose config` 通过 |
 | 部署环境变量 | ✅ | [.env.example](.env.example)，仅发布地址/端口两项 |
@@ -69,7 +69,7 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 | 2.1 | TrueNAS SCALE 25.10 / Docker / Custom App | 🟡 | Compose/Docker 就绪；**真实 TrueNAS 部署未执行** |
 | 2.2 | 源 Dataset 只读挂载，恢复目标可写 | 🟡 | Compose 示例已配置；需按实际路径调整并真机验证 |
 | 2.3 | OpenZFS 用户态兼容、`/dev/zfs` | 🟡 | 本机/容器无 ZFS 模块；zfsbox 命令测试通过；生产宿主未验 |
-| 2.4 | 容器重启可读取同一快照 | 🟡 | ZFS 适配器/GUID/hold 代码；真实宿主未验 |
+| 2.4 | 容器重启可读取同一快照 | ✅/🟡 | ZFS 适配器/GUID/hold；本地/NFS/SSHFS 自适应路径已单测 |
 | 2.5 | 子 Dataset 边界跳过并报告 | ✅ | `SnapshotScanner` 跳过 mountpoint；测试 |
 | 2.6 | 源 Dataset/子目录身份固定 | 🟡 | Dataset GUID 校验；子目录身份持久化未完整落库 |
 | 2.7 | 任务专属 hold/命名前缀/单快照销毁 | ✅ | `app/snapshot/zfs.py`；真实 zfsbox 测试 |
@@ -320,6 +320,10 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 
 ## 16. 部署配置核对
 
+### 快照文件访问路径
+
+`zfs.snapshot_access` 支持 `auto`/`local`/`nfs`/`ssh`；`auto` 依次尝试 NFS 直接挂载、远程 shell 用户 SSHFS 挂载、本地路径。配置项为 `nfs_mount_root`、`ssh_mount_root`，均要求包含 `.zfs/snapshot/<snapshot>`。
+
 ### Compose 只暴露两个进入 Web 的参数
 
 ```bash
@@ -373,7 +377,7 @@ Compose 不再向容器传应用环境变量。以下均在 Web `/settings` 配�
 
 ## 18. 最终签字建议
 
-- [ ] 代码/文档交付：通过（290 passed, 1 skipped）
+- [ ] 代码/文档交付：通过（293 passed, 1 skipped）
 - [ ] 真实 115 核心链路：通过（9 passed）
 - [ ] 真实 ZFS 命令级：通过（1 passed）
 - [x] 真实主机 ZFS + 真实 115 小规模完整链路：通过（新测试容器）

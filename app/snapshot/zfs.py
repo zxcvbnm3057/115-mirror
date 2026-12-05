@@ -1183,20 +1183,54 @@ class ZfsAdapter:
 
     # -- mount paths ------------------------------------------------------
 
+    def _snapshot_view_roots(self) -> list[tuple[str, Path]]:
+        """Return configured snapshot-view roots in adaptive preference order."""
+        mode = self.settings.snapshot_access
+        if mode not in {"auto", "local", "nfs", "ssh"}:
+            raise ZfsEnvironmentError(
+                f"unsupported zfs.snapshot_access {mode!r}; expected auto/local/nfs/ssh"
+            )
+        candidates: list[tuple[str, Path]] = []
+        if mode in {"auto", "nfs"}:
+            if self.settings.nfs_mount_root is not None:
+                candidates.append(("nfs", self.settings.nfs_mount_root))
+            elif mode == "nfs":
+                raise ZfsEnvironmentError(
+                    "zfs.snapshot_access=nfs requires zfs.nfs_mount_root"
+                )
+        if mode in {"auto", "ssh"}:
+            if self.settings.ssh_mount_root is not None:
+                candidates.append(("ssh", self.settings.ssh_mount_root))
+            elif mode == "ssh":
+                raise ZfsEnvironmentError(
+                    "zfs.snapshot_access=ssh requires zfs.ssh_mount_root"
+                )
+        if mode in {"auto", "local"}:
+            candidates.append(("local", Path(self._effective_mountpoint())))
+        seen: set[Path] = set()
+        unique: list[tuple[str, Path]] = []
+        for label, root in candidates:
+            normalized = Path(os.path.realpath(root))
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            unique.append((label, root))
+        return unique
+
     def snapshot_mount_path(
         self,
         snapshot: str | SnapshotInfo,
         *,
         subdir: bytes | str | None = None,
     ) -> Path:
-        """Return the read path of a snapshot, optionally of a subdirectory.
+        """Return a readable snapshot path through local/NFS/SSH view roots.
 
-        Fails with :class:`ZfsPathError` when the snapshot directory is missing,
-        unreadable, or when ``subdir`` is absolute, contains ``.``/``..``/NUL
-        or traverses a symlink that escapes the snapshot root.
+        ``zfs.snapshot_access=auto`` tries NFS, then SSHFS, then local.  The
+        first root containing ``<root>/.zfs/snapshot/<name>`` wins; this lets a
+        deployment use direct NFS when available and fall back to a remote
+        shell-user SSH mount without changing the backup job.
         """
         dataset, name, _ = self._resolve_snapshot(snapshot)
-        mountpoint = self._effective_mountpoint()
         if self.settings.snapdir_required:
             snapdir = self.get_property(dataset, "snapdir").strip()
             if snapdir == "disabled":
@@ -1205,21 +1239,28 @@ class ZfsAdapter:
                     "entry <mountpoint>/.zfs/snapshot is unavailable. Set "
                     "snapdir=hidden (or visible) and restart the container."
                 )
-        snap_parent = Path(mountpoint) / ".zfs" / "snapshot"
-        root = snap_parent / name
-        if not os.path.isdir(root):
-            raise ZfsPathError(f"snapshot directory is missing: {root}")
-        if not os.access(root, os.R_OK | os.X_OK):
-            raise ZfsPathError(f"snapshot directory is not readable: {root}")
-        root_real = Path(os.path.realpath(root))
-        parent_real = Path(os.path.realpath(snap_parent))
-        if not _is_within(root_real, parent_real):
-            raise ZfsPathError(
-                f"snapshot directory {root} escapes {snap_parent} via a symlink"
-            )
-        if subdir is None or subdir == b"" or subdir == "":
-            return root
-        return self._resolve_subdir(root, root_real, subdir)
+        attempts: list[str] = []
+        for label, mount_root in self._snapshot_view_roots():
+            snap_parent = Path(mount_root) / ".zfs" / "snapshot"
+            root = snap_parent / name
+            attempts.append(f"{label}:{root}")
+            if not os.path.isdir(root):
+                continue
+            if not os.access(root, os.R_OK | os.X_OK):
+                attempts[-1] += " (not readable)"
+                continue
+            root_real = Path(os.path.realpath(root))
+            parent_real = Path(os.path.realpath(snap_parent))
+            if not _is_within(root_real, parent_real):
+                attempts[-1] += " (symlink escape)"
+                continue
+            if subdir is None or subdir == b"" or subdir == "":
+                return root
+            return self._resolve_subdir(root, root_real, subdir)
+        raise ZfsPathError(
+            "snapshot directory is missing or unreadable; tried: "
+            + ", ".join(attempts)
+        )
 
     def _resolve_subdir(self, root: Path, root_real: Path, subdir: bytes | str) -> Path:
         raw = subdir if isinstance(subdir, bytes) else os.fsencode(subdir)

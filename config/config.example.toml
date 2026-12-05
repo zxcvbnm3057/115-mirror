@@ -54,6 +54,16 @@ snapshot_prefix = "s115"
 hold_tag = "nasbackup"
 command_timeout_seconds = 60
 snapdir_required = true
+
+# Snapshot file-access strategy:
+#   auto = NFS mount -> SSHFS mount -> local mount_root
+#   local = current container path only
+#   nfs   = direct NFS mount only
+#   ssh   = remote shell-user SSHFS mount only
+# Mount roots must expose <root>/.zfs/snapshot/<snapshot>.
+snapshot_access = "auto"
+nfs_mount_root = ""             # e.g. /nfs/tank/data
+ssh_mount_root = ""             # e.g. /sshfs/tank/data (sshfs + IdentityFile)
 # mock = true                  # tests/demo only: in-memory CLI backend
 
 [retention]

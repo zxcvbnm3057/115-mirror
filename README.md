@@ -129,7 +129,29 @@ zfs diff -FH <old> <new>
 
 SSH 远程 `zfs` 传输（zfsbox）仅用于测试：必须显式设置 `NASB_ZFS_SSH_TEST=1`，否则 `ZfsAdapter` 在初始化时直接拒绝。生产路径不启用 SSH 隧道；生产使用本机 `/dev/zfs` 或受支持的真实挂载部署。
 
-`snapshot_mount_path()` 优先验证 `<mountpoint>/.zfs/snapshot/<name>`；`snapdir=disabled` 会报告部署故障。hold 失败视为固定失败；销毁前检查残留 hold，拒绝递归销毁。
+`snapshot_mount_path()` 按 `zfs.snapshot_access` 选择文件访问路径：
+
+```text
+auto  -> nfs_mount_root -> ssh_mount_root -> local mount_root
+nfs   -> 只使用 nfs_mount_root
+ssh   -> 只使用 ssh_mount_root
+local -> 只使用容器内 mount_root
+```
+
+每个 root 都必须包含 `<root>/.zfs/snapshot/<snapshot>`。这样可以直接挂载 NFS，也可以由远程 shell 用户通过 SSHFS 挂载同一数据集，备份任务无需改变。`snapdir=disabled` 会报告部署故障。hold 失败视为固定失败；销毁前检查残留 hold，拒绝递归销毁。
+
+挂载示例：
+
+```bash
+# 直接 NFS 挂载
+mount -t nfs4 192.168.137.50:/srv/dockerpool/data /nfs/tank/data
+
+# 远程 shell 用户 + 密钥的 SSHFS 挂载
+sshfs -o IdentityFile=/run/secrets/zfs_key -o StrictHostKeyChecking=yes \
+  zfsadmin@192.168.137.50:/srv/dockerpool/data /sshfs/tank/data
+```
+
+SSH 命令传输仍受 `NASB_ZFS_SSH_TEST=1` 测试门禁保护；NFS/SSHFS 文件访问由部署层挂载，不需要把私钥写入镜像。
 
 无 ZFS 的开发/测试环境使用 `MockZfsRunner`（CLI 语义完整，并会物化快照目录）：
 

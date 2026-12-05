@@ -23,7 +23,7 @@ nasbackup zfs check --dataset tank/your_dataset
 最近一次结果：
 
 ```text
-离线全量：290 passed, 1 skipped（新测试容器 108.57s）
+离线全量：293 passed, 1 skipped（新测试容器 107.37s）
 真实 115 + Mock ZFS：2 passed（约 119s，测试根目录已清理）
 ruff check app：All checks passed
 ```
