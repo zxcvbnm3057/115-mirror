@@ -15,6 +15,7 @@ import contextlib
 import logging
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -43,11 +44,11 @@ from app.database.index import (
 from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
 from app.database.schema import TaskStatus
-from app.errors import AppError, IntegrityError, RateLimitedError, ValidationError
+from app.errors import AppError, BlockedError, IntegrityError, RateLimitedError, ValidationError
 from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
-from app.snapshot.remote import RemoteSnapshotService
+from app.snapshot.remote import RemoteSnapshotService, repository_lock_path
 from app.snapshot.zfs import ZfsAdapter, ZfsDiffType, snapshot_name
 from app.utils.atomic import FileLock
 from app.utils.time import utc_now_ns
@@ -177,30 +178,28 @@ class BackupExecutor:
 
     # -------------------------------------------------------------------- run
     def run(self) -> BackupOutcome:
-        with FileLock(self.work_dir / f"{self.repo_id}.backup.lock", timeout=0):
+        if self.repo_key is None or len(self.repo_key) != 32:
+            raise ValidationError("a valid repository key is required before starting a backup")
+        with FileLock(repository_lock_path(self.ledger), timeout=0):
             self.ledger.interrupt_running_tasks()
             self._recover_remote_commits()
             return self._run_locked()
 
     def _recover_remote_commits(self) -> None:
-        with contextlib.suppress(Exception):
-            recovery = RemoteSnapshotService(
-                repo_id=self.repo_id,
-                storage=self.storage,
-                ledger=self.ledger,
-                index=self.index,
-                layout=self.layout,
-                work_dir=self.work_dir,
-                retention=self.settings.retention,
-                codec=CatalogCodec(
-                    self.repo_key, allow_plaintext=self.repo_key is None
-                ),
-            ).recover_commits()
-            if recovery.get("problems"):
-                logger.warning(
-                    "remote commit recovery reported problems: %s",
-                    recovery["problems"],
-                )
+        service = RemoteSnapshotService(
+            repo_id=self.repo_id,
+            storage=self.storage,
+            ledger=self.ledger,
+            index=self.index,
+            layout=self.layout,
+            work_dir=self.work_dir,
+            retention=self.settings.retention,
+            codec=CatalogCodec(self.repo_key),
+        )
+        recovery = service.recover_commits(lock_held=True)
+        if recovery.get("problems"):
+            raise BlockedError("remote commit recovery failed; verify the repository before backup")
+        service.preflight_publish()
 
     def _run_locked(self) -> BackupOutcome:
         task_id = uuid.uuid4().hex[:16]
@@ -387,13 +386,14 @@ class BackupExecutor:
                 layout=self.layout,
                 work_dir=self.work_dir,
                 retention=self.settings.retention,
-                codec=CatalogCodec(self.repo_key, allow_plaintext=self.repo_key is None),
+                codec=CatalogCodec(self.repo_key),
                 fault_hook=self.fault_hook,
             )
             loaded = service.publish_snapshot(
                 snapshot_id,
                 task_id=task_id,
                 switch_callback=switch_callback,
+                lock_held=True,
             )
             # Apply the repository's recovery-point limit after the commit.
             with contextlib.suppress(Exception):
@@ -409,13 +409,10 @@ class BackupExecutor:
                         layout=self.layout,
                         work_dir=self.work_dir,
                         retention=self.settings.retention,
-                        codec=CatalogCodec(
-                            self.repo_key,
-                            allow_plaintext=self.repo_key is None,
-                        ),
+                        codec=CatalogCodec(self.repo_key),
                     )
                     if len(live_service.list_recovery_points()) > limit:
-                        live_service.set_max_remote_snapshots(limit)
+                        live_service.set_max_remote_snapshots(limit, lock_held=True)
             final_generation = self.index.meta().generation
             if self._used_full_scan:
                 self.ledger.set_config(
@@ -461,9 +458,13 @@ class BackupExecutor:
             self._stop_uploader()
             if not publish_started:
                 self._delete_uploaded_objects()
-            if snapshot is not None and not publish_started and not rate_limited:
+            if (
+                snapshot is not None
+                and not publish_started
+                and not rate_limited
+            ):
                 with contextlib.suppress(Exception):
-                    self.zfs.cleanup_snapshot(snapshot.name)
+                    self.zfs.cleanup_snapshot(snapshot, expected_guid=snapshot.guid)
             raise
         finally:
             if self._upload_thread is not None and self._upload_thread.is_alive():
@@ -911,20 +912,42 @@ class BackupExecutor:
 
     # ------------------------------------------------------------- cleanup
     def _cleanup_old_snapshots(self, current_name: str) -> None:
-        with contextlib.suppress(Exception):
-            snapshots = [
-                item
-                for item in self.zfs.list_snapshots()
-                if item.name.startswith(f"{self.settings.zfs.snapshot_prefix}-")
-            ]
-            snapshots.sort(key=lambda item: item.creation_ns, reverse=True)
-            keep = {item.name for item in snapshots[:2]}
-            keep.add(current_name)
-            for item in snapshots:
-                if item.name in keep:
+        try:
+            if (
+                self.expected_dataset_guid
+                and self.zfs.dataset_guid() != self.expected_dataset_guid
+            ):
+                return
+            prefix = self.settings.zfs.snapshot_prefix
+            pattern = re.compile(
+                rf"{re.escape(prefix)}-([0-9a-f]{{16}})-[0-9]{{8}}T[0-9]{{6}}Z"
+            )
+            snapshots = []
+            completed = []
+            for item in self.zfs.list_snapshots(prefix=f"{prefix}-"):
+                match = pattern.fullmatch(item.name)
+                if item.dataset != self.dataset or match is None or not item.guid:
                     continue
-                with contextlib.suppress(Exception):
-                    self.zfs.cleanup_snapshot(item.name)
+                task = self.ledger.get_task(match[1])
+                if (
+                    task is not None
+                    and task.task_type == "BACKUP"
+                    and task.source_snapshot_guid == item.guid
+                ):
+                    snapshots.append(item)
+                    if item.name != current_name and task.status == TaskStatus.COMPLETED:
+                        completed.append(item)
+            previous = max(completed, key=lambda item: item.creation_ns, default=None)
+        except (AppError, OSError):
+            logger.warning("could not enumerate owned ZFS snapshots for cleanup", exc_info=True)
+            return
+        for item in snapshots:
+            if item.name == current_name or item == previous:
+                continue
+            try:
+                self.zfs.cleanup_snapshot(item, expected_guid=item.guid, require_hold=True)
+            except (AppError, OSError):
+                logger.warning("retaining ZFS snapshot %s after cleanup failure", item.name, exc_info=True)
 
 
 def _file_source(path: bytes):

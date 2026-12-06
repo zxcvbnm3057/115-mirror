@@ -16,7 +16,7 @@ from app.database.index import (
 )
 from app.database.ledger import GcCandidate, LedgerStore
 from app.database.manager import Database
-from app.errors import IntegrityError
+from app.errors import BlockedError, IntegrityError
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
 from app.snapshot.remote import RemoteSnapshotService
@@ -503,6 +503,9 @@ def test_gc_state_survives_restart_before_confirmation(tmp_path):
         entry for entry in storage.list_folder(layout.catalogs_id)
         if entry.name == "4.bin"
     )
+    # The protocol makes positive authenticated retirement evidence durable
+    # before allowing the provider delete request.
+    service._authorize_retirement(service.load_catalog().catalog.prev_catalog)
     ledger.upsert_gc_candidate(
         GcCandidate(
             object_id="catalog:4",
@@ -582,3 +585,108 @@ def test_catalog_without_complete_sqlite_is_invalid(tmp_path):
     names = {entry.name for entry in service.list_remote_catalogs()}
     assert "1.bin" not in names
     assert "2.bin" in names
+
+
+def test_catalog_has_no_plaintext_or_previous_format(tmp_path):
+    storage, _, index, _, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    current = service.publish_snapshot("s1")
+    plaintext = b"NBCAT\x01" + b"plaintext catalog" * 8
+    node = storage.nodes[current.info.file_id]
+    node.data = plaintext
+    node.size = len(plaintext)
+    node.sha1 = hashlib.sha1(plaintext, usedforsecurity=False).hexdigest().upper()
+    with pytest.raises(IntegrityError, match="magic/version"):
+        service.load_catalog()
+
+
+def test_metadata_upload_without_key_does_not_touch_remote(tmp_path):
+    storage, _, index, _, _, service = make_env(tmp_path, key=None)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    before = set(storage.nodes)
+    with pytest.raises(BlockedError, match="repository key"):
+        service.ensure_manifest(index, "s1")
+    with pytest.raises(BlockedError, match="repository key"):
+        service.publish_snapshot("s1")
+    assert set(storage.nodes) == before
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("trust_index", [False, True])
+def test_rollback_or_empty_catalog_listing_blocks_mutations(tmp_path, monkeypatch, empty, trust_index):
+    storage, _, index, ledger, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    service.publish_snapshot("s1")
+    snapshot(index, sid="s2", order=2, parent="s1", kind="INCREMENTAL", entries=[])
+    service.publish_snapshot("s2")
+    if trust_index:
+        ledger.db.connection.execute("DELETE FROM catalog_commits")
+    else:
+        index.update_meta(generation=0, commit_id=None)
+    list_folder = storage.list_folder
+    def incomplete(parent_id):
+        entries = list_folder(parent_id)
+        if parent_id != layout.catalogs_id:
+            return entries
+        return [] if empty else [entry for entry in entries if entry.name == "1.bin"]
+    monkeypatch.setattr(storage, "list_folder", incomplete)
+    before = set(storage.nodes)
+    for operation in (service.collect_garbage, service.preflight_publish, service.recover_commits):
+        with pytest.raises(BlockedError, match="below trusted generation 2"):
+            operation()
+    assert set(storage.nodes) == before
+
+
+def test_recovered_head_remains_anchored_when_listing_becomes_empty(tmp_path, monkeypatch):
+    storage, _, index, ledger, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    committed = service.publish_snapshot("s1")
+    index.update_meta(generation=0, commit_id=None)
+    ledger.db.connection.execute("DELETE FROM catalog_commits")
+    assert service.recover_commits()["recovered"] == 1
+    assert ledger.latest_commit(published_only=True).catalog_digest == committed.digest
+    assert index.meta().commit_id == committed.catalog.commit_id
+    listing = storage.list_folder
+    monkeypatch.setattr(storage, "list_folder", lambda pid: [] if pid == layout.catalogs_id else listing(pid))
+    with pytest.raises(BlockedError, match="below trusted generation 1"):
+        service.collect_garbage()
+
+
+def test_gc_blocks_candidate_whose_file_moved_to_another_parent(tmp_path):
+    storage, _, index, _, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    older = service.publish_snapshot("s1")
+    snapshot(index, sid="s2", order=2, parent="s1", kind="INCREMENTAL", entries=[])
+    service.publish_snapshot("s2")
+    storage.nodes[older.info.file_id].parent_id = storage.add_folder("outside")
+    report = service.collect_garbage()
+    assert report.blocked and "repository parent" in report.errors[0]
+    assert older.info.file_id in storage.nodes
+
+
+def test_gc_never_deletes_a_live_remote_file_via_alias_candidate(tmp_path):
+    storage, _, index, ledger, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    current = service.publish_snapshot("s1")
+    ref = current.catalog.snapshots[0].manifest
+    ledger.upsert_gc_candidate(GcCandidate(
+        object_id="unrelated-alias", remote_file_id=ref.remote_file_id,
+        remote_parent_id=ref.remote_parent_id, state="CANDIDATE",
+    ))
+    assert service.collect_garbage().skipped == 1
+    assert ref.remote_file_id in storage.nodes
+
+
+def test_gc_waits_if_known_historical_catalog_is_omitted_from_listing(tmp_path, monkeypatch):
+    storage, _, index, ledger, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    older = service.publish_snapshot("s1")
+    snapshot(index, sid="s2", order=2, parent="s1", kind="INCREMENTAL", entries=[])
+    service.publish_snapshot("s2")
+    ledger.db.connection.execute("DELETE FROM gc_candidates WHERE object_id = ?", ("catalog:1",))
+    listing = storage.list_folder
+    monkeypatch.setattr(storage, "list_folder", lambda pid: [
+        item for item in listing(pid) if item.file_id != older.info.file_id
+    ])
+    assert service.collect_garbage().waiting > 0
+    assert older.catalog.sqlite_backup.remote_file_id in storage.nodes

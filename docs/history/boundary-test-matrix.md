@@ -1,5 +1,7 @@
 # 边界条件测试矩阵
 
+> 本矩阵记录早期测试范围；当前宿主验收见 [边界测试](../BOUNDARY_TESTS.md)。
+
 本文件把需求文档中与本次交付六个模块相关的边界条件映射到自动化测试。测试分三层：
 
 1. `tests/unit`：纯函数、SQLite、ZFS CLI/Mock、认证、加密容器。
@@ -7,6 +9,8 @@
 3. `NASB_REAL_115=1`：**同一套 Mock ZFS 流程切换到真实 115**（只 mock ZFS）。
 
 ## 运行方式
+
+以下是历史命令。Python 测试在当时的开发容器 Shell 执行。`nasbackup zfs check` 在具有 `/dev/zfs` 的应用容器 Shell 执行。
 
 ```bash
 # 离线全量回归（fake115 + MockZFS，不需要网络/凭据）
@@ -16,7 +20,7 @@ PYTHONPATH=. python -m pytest -q
 NASB_REAL_115=1 PYTHONPATH=. python -m pytest \
   tests/integration/test_mock_zfs_pipeline.py -q -s
 
-# ZFS 真实宿主检查（容器有 /dev/zfs 时）
+# 应用容器 Shell（有 /dev/zfs 时）
 nasbackup zfs check --dataset tank/your_dataset
 ```
 
@@ -223,6 +227,8 @@ zpool create ... img -> The ZFS modules are not loaded
 - 115 配额/回收站空间释放、真实账号目录上限、持续数小时限流后的自动任务续跑。
 
 ## 8. 真实 115 + Mock ZFS 最近证据
+
+**历史开发容器 Shell。**
 
 ```bash
 NASB_REAL_115=1 python -m pytest tests/integration/test_mock_zfs_pipeline.py -q -s

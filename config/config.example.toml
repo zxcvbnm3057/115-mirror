@@ -1,5 +1,5 @@
-# Copy to config/config.toml and adjust. Environment variables NASB_* override
-# the corresponding values (see app/config.py).
+# Default settings bundled into the inner image at /config/config.toml.
+# Environment variables NASB_* override corresponding settings (see app/config.py).
 
 [paths]
 data_dir = "data"
@@ -21,6 +21,9 @@ login_window_seconds = 900
 scheduler_enabled = true
 scheduler_poll_seconds = 15
 lockout_seconds = 900
+# Provision this trusted directory/mount beforehand; no symlink components.
+# Web restores may only write to subdirectories here. CLI targets are independent.
+restore_root = "/restore"
 
 [115]
 # Keep secrets in data/secrets or the environment, not in a public repository.
@@ -49,21 +52,13 @@ oss_signature_version = "v1"
 [zfs]
 enabled = true
 binary = "/sbin/zfs"
-dataset = ""                    # e.g. "tank/photos"; per-task overrides in the UI
+dataset = ""                    # one mounted dataset per instance, e.g. "tank/photos"
 snapshot_prefix = "s115"
 hold_tag = "nasbackup"
 command_timeout_seconds = 60
 snapdir_required = true
-
-# Snapshot file-access strategy:
-#   auto = NFS mount -> SSHFS mount -> local mount_root
-#   local = current container path only
-#   nfs   = direct NFS mount only
-#   ssh   = remote shell-user SSHFS mount only
-# Mount roots must expose <root>/.zfs/snapshot/<snapshot>.
-snapshot_access = "auto"
-nfs_mount_root = ""             # e.g. /nfs/tank/data
-ssh_mount_root = ""             # e.g. /sshfs/tank/data (sshfs + IdentityFile)
+# Defaults to the ZFS mountpoint, which must be mounted at the same path inside.
+# mount_root = "/mnt/tank/photos"
 # mock = true                  # tests/demo only: in-memory CLI backend
 
 [retention]

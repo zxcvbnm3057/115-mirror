@@ -9,6 +9,7 @@ import os
 import stat
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,12 +21,35 @@ from app.backup.acl import apply_acl, verify_acl
 from app.crypto.file import iter_decrypt_stream
 from app.database.index import EntryVersion, IndexStore, ViewEntry
 from app.errors import (
+    AuthRequiredError,
+    BlockedError,
     ConflictError,
     IntegrityError,
     NotFoundError,
     OperationCancelled,
+    RateLimitedError,
     ValidationError,
 )
+
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def restore_target_parts(root: Path, target: str | Path) -> tuple[str, ...]:
+    """Validate the Web target lexically; the executor opens it without following links."""
+    target_path = Path(target)
+    if (
+        root.anchor != "/"
+        or root == Path("/")
+        or target_path.anchor != "/"
+        or ".." in root.parts
+        or ".." in target_path.parts
+        or "\x00" in str(root)
+        or "\x00" in str(target_path)
+        or not target_path.is_relative_to(root)
+        or target_path == root
+    ):
+        raise ValidationError(f"restore target must be an absolute subdirectory of {root}")
+    return target_path.relative_to(root).parts
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +70,7 @@ class RestoreExecutor:
         storage: Any,
         repository_key: bytes | None,
         target_root: str | Path,
+        trusted_root: str | Path | None = None,
         overwrite: bool = False,
         apply_owner: bool = False,
         root_mode: bool = False,
@@ -56,6 +81,7 @@ class RestoreExecutor:
         self.storage = storage
         self.repository_key = repository_key
         self.target_root = Path(target_root)
+        self.trusted_root = Path(trusted_root) if trusted_root is not None else None
         self.overwrite = overwrite
         self.apply_owner = apply_owner
         self.root_mode = root_mode
@@ -70,62 +96,70 @@ class RestoreExecutor:
         snapshot = self.index.get_snapshot(snapshot_id)
         if snapshot is None:
             raise NotFoundError(f"snapshot not found: {snapshot_id}")
-        self.target_root.mkdir(parents=True, exist_ok=True)
-        target_root = self.target_root.resolve()
+        self._check_control()
+        # The DB range scan is a byte prefix match, so enforce a component boundary.
+        prefix = b"/" + b"/".join(_entry_parts(prefix))
+        with self._open_target_root() as root_fd:
+            return self._restore_tree(root_fd, snapshot_id, prefix)
+
+    def _restore_tree(self, root_fd: int, snapshot_id: str, prefix: bytes) -> RestoreReport:
         files = directories = symlinks = 0
         skipped: list[str] = []
         failures: list[str] = []
-        directory_attrs: list[tuple[Path, EntryVersion]] = []
-        for entry in self.index.view_entries(snapshot_id, prefix=prefix):
-            self._check_control()
-            relative = entry.path
-            if prefix not in (b"/", b"") and relative.startswith(
-                prefix.rstrip(b"/") + b"/"
-            ):
-                relative = b"/" + relative[len(prefix.rstrip(b"/") + b"/") :]
-            try:
-                target = self._safe_target(target_root, relative)
-            except ValidationError as exc:
-                failures.append(f"{relative!r}: {exc}")
-                continue
-            try:
-                if entry.version.entry_type == "DIRECTORY":
-                    target.mkdir(parents=True, exist_ok=True)
-                    directories += 1
-                    directory_attrs.append((target, entry.version))
-                elif entry.version.entry_type == "SYMLINK":
-                    if target.exists() or target.is_symlink():
-                        if not self.overwrite:
-                            skipped.append(f"{relative!r}: target exists")
-                            continue
-                        target.unlink()
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(
-                        os.fsdecode(entry.version.link_target or b""),
-                        os.fsdecode(target),
-                    )
-                    symlinks += 1
-                    self._apply_attrs(target, entry.version, is_dir=False)
-                elif entry.version.entry_type == "FILE":
-                    if target.exists() or target.is_symlink():
-                        if not self.overwrite:
-                            skipped.append(f"{relative!r}: target exists")
-                            continue
-                        target.unlink()
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    self._restore_file(entry, target)
-                    files += 1
-                else:
-                    failures.append(f"{relative!r}: unsupported type")
-            except Exception as exc:  # noqa: BLE001 - per-path isolation
-                failures.append(f"{relative!r}: {type(exc).__name__}: {exc}")
-        for target, version in sorted(
-            directory_attrs, key=lambda item: len(item[0].parts), reverse=True
+        directory_attrs: list[tuple[tuple[bytes, ...], EntryVersion, tuple[int, int]]] = []
+        matched = False
+        entries = self.index.view_entries(snapshot_id, prefix=prefix)
+        with contextlib.closing(entries):
+            for entry in entries:
+                self._check_control()
+                relative = entry.path
+                if prefix != b"/":
+                    if relative.startswith(prefix + b"/"):
+                        relative = relative[len(prefix):]
+                    elif relative != prefix:
+                        continue
+                    elif entry.version.entry_type == "DIRECTORY":
+                        relative = b"/"
+                matched = True
+                try:
+                    parts = _entry_parts(relative)
+                    if entry.version.entry_type == "DIRECTORY":
+                        with _open_directories(root_fd, parts, create=True) as directory_fd:
+                            identity = _inode(directory_fd)
+                        directory_attrs.append((parts, entry.version, identity))
+                    elif entry.version.entry_type in {"FILE", "SYMLINK"}:
+                        if not parts:
+                            raise ValidationError("non-directory entry at restore root")
+                        with _open_directories(root_fd, parts[:-1], create=True) as parent_fd:
+                            self._restore_leaf(entry, parent_fd, parts[-1], self.overwrite)
+                        if entry.version.entry_type == "FILE":
+                            files += 1
+                        else:
+                            symlinks += 1
+                    else:
+                        failures.append(f"{relative!r}: unsupported type")
+                except ConflictError:
+                    skipped.append(f"{relative!r}: target exists")
+                except (OperationCancelled, BlockedError, AuthRequiredError, RateLimitedError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - per-path isolation
+                    failures.append(f"{relative!r}: {type(exc).__name__}: {exc}")
+        if not matched and prefix != b"/":
+            raise NotFoundError("restore path is not present in this snapshot")
+        for parts, version, identity in sorted(
+            directory_attrs, key=lambda item: len(item[0]), reverse=True
         ):
+            self._check_control()
             try:
-                self._apply_attrs(target, version, is_dir=True)
+                with _open_directories(root_fd, parts, create=False) as directory_fd:
+                    if _inode(directory_fd) != identity:
+                        raise ValidationError("restore directory changed before metadata application")
+                    self._apply_attrs(directory_fd, version, is_dir=True)
+                directories += 1
             except Exception as exc:  # noqa: BLE001
-                failures.append(f"{target}: attributes: {type(exc).__name__}: {exc}")
+                path = b"/" + b"/".join(parts)
+                failures.append(f"{path!r}: attributes: {type(exc).__name__}: {exc}")
+        self._check_control()
         return RestoreReport(
             snapshot_id=snapshot_id,
             restored_files=files,
@@ -146,22 +180,22 @@ class RestoreExecutor:
         entry = self.index.view_get(snapshot_id, relative_path)
         if entry is None:
             raise NotFoundError("file is not present in this snapshot")
-        target_path = Path(target)
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        if target_path.exists() or target_path.is_symlink():
-            if not (self.overwrite if overwrite is None else overwrite):
-                raise ConflictError("restore target already exists")
-            target_path.unlink()
-        if entry.version.entry_type == "SYMLINK":
-            os.symlink(
-                os.fsdecode(entry.version.link_target or b""),
-                os.fsdecode(target_path),
-            )
-            self._apply_attrs(target_path, entry.version, is_dir=False)
-            return
-        if entry.version.entry_type != "FILE":
+        if entry.version.entry_type not in {"FILE", "SYMLINK"}:
             raise ValidationError("restore_one only supports files/symlinks")
-        self._restore_file(entry, target_path)
+        self._check_control()
+        overwrite = self.overwrite if overwrite is None else overwrite
+        target_path = Path(target).absolute()
+        if self.trusted_root is None:
+            base = Path("/")
+            parts = _absolute_parts(target_path)
+        else:
+            base = self.trusted_root
+            parts = restore_target_parts(base, target_path)
+        if not parts:
+            raise ValidationError("restore_one requires a file destination")
+        with _open_absolute(base, create=False) as root_fd:
+            with _open_directories(root_fd, parts[:-1], create=True) as parent_fd:
+                self._restore_leaf(entry, parent_fd, parts[-1], overwrite)
 
     def iter_file_plaintext(
         self, snapshot_id: str, relative_path: bytes
@@ -175,46 +209,82 @@ class RestoreExecutor:
         yield from self._iter_plaintext(entry)
 
     # --------------------------------------------------------------- internals
-    def _restore_file(self, entry: ViewEntry, target: Path) -> None:
-        version = entry.version
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        fd = os.open(target, flags, 0o600)
-        try:
-            if version.content_id is not None:
-                if self.repository_key is None:
-                    raise ValidationError(
-                        "repository key is required to decrypt files"
-                    )
-                content = self.index.get_content(version.content_id)
-                if content is None:
-                    raise IntegrityError(
-                        f"content metadata missing: {version.content_id}"
-                    )
-                sha1 = hashlib.sha1(usedforsecurity=False)
-                digest = blake3.blake3()
-                written = 0
-                for chunk in self._iter_plaintext(entry):
-                    self._check_control()
-                    _write_all(fd, chunk)
-                    sha1.update(chunk)
-                    digest.update(chunk)
-                    written += len(chunk)
-                if (
-                    written != content.plaintext_size
-                    or sha1.hexdigest().upper() != content.plaintext_sha1.upper()
-                    or digest.hexdigest() != content.plaintext_blake3
-                ):
-                    raise IntegrityError("restored plaintext fingerprint mismatch")
-            os.fsync(fd)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with contextlib.suppress(FileNotFoundError):
-                target.unlink()
-            raise
+    @contextlib.contextmanager
+    def _open_target_root(self) -> Iterator[int]:
+        if self.trusted_root is None:
+            with _open_absolute(self.target_root.absolute(), create=True) as fd:
+                yield fd
         else:
-            os.close(fd)
-        self._apply_attrs(target, version, is_dir=False)
+            parts = restore_target_parts(self.trusted_root, self.target_root)
+            with _open_absolute(self.trusted_root, create=False) as root_fd:
+                with _open_directories(root_fd, parts, create=True) as fd:
+                    yield fd
+
+    def _restore_leaf(
+        self, entry: ViewEntry, parent_fd: int, name: str | bytes, overwrite: bool
+    ) -> None:
+        if not overwrite:
+            try:
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ConflictError("restore target already exists")
+
+        # Stage on the destination filesystem in a private directory, so the
+        # staged inode cannot be swapped while validating it. Never open or
+        # unlink the old destination as part of writing the new contents.
+        with _staging_directory(parent_fd) as stage_fd:
+            if entry.version.entry_type == "SYMLINK":
+                os.symlink(entry.version.link_target or b"", "entry", dir_fd=stage_fd)
+                self._apply_symlink_attrs(stage_fd, "entry", entry.version)
+            else:
+                fd = os.open(
+                    "entry", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600, dir_fd=stage_fd,
+                )
+                try:
+                    self._restore_file(entry, fd)
+                    self._apply_attrs(fd, entry.version, is_dir=False)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            self._check_control()
+            if overwrite:
+                os.replace("entry", name, src_dir_fd=stage_fd, dst_dir_fd=parent_fd)
+            else:
+                try:
+                    os.link(
+                        "entry", name, src_dir_fd=stage_fd, dst_dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError as exc:
+                    raise ConflictError("restore target already exists") from exc
+
+    def _restore_file(self, entry: ViewEntry, fd: int) -> None:
+        version = entry.version
+        if version.content_id is None:
+            return
+        if self.repository_key is None:
+            raise ValidationError("repository key is required to decrypt files")
+        content = self.index.get_content(version.content_id)
+        if content is None:
+            raise IntegrityError(f"content metadata missing: {version.content_id}")
+        sha1 = hashlib.sha1(usedforsecurity=False)
+        digest = blake3.blake3()
+        written = 0
+        for chunk in self._iter_plaintext(entry):
+            self._check_control()
+            _write_all(fd, chunk)
+            sha1.update(chunk)
+            digest.update(chunk)
+            written += len(chunk)
+        if (
+            written != content.plaintext_size
+            or sha1.hexdigest().upper() != content.plaintext_sha1.upper()
+            or digest.hexdigest() != content.plaintext_blake3
+        ):
+            raise IntegrityError("restored plaintext fingerprint mismatch")
 
     def _check_control(self) -> None:
         while self.pause_event is not None and self.pause_event.is_set():
@@ -273,59 +343,115 @@ class RestoreExecutor:
         )
         yield blob[offset : offset + length]
 
-    def _apply_attrs(self, path: Path, version: EntryVersion, *, is_dir: bool) -> None:
+    def _apply_attrs(self, fd: int, version: EntryVersion, *, is_dir: bool) -> None:
         mode = 0o755 if self.root_mode else version.mode & 0o7777
-        uid = 0 if self.root_mode else version.uid
-        gid = 0 if self.root_mode else version.gid
-        try:
-            os.chmod(path, mode, follow_symlinks=False)
-        except (NotImplementedError, OSError) as exc:
-            if version.entry_type != "SYMLINK":
-                raise ValidationError(f"chmod failed: {exc}") from exc
         if self.apply_owner or self.root_mode:
-            try:
-                os.chown(path, uid, gid, follow_symlinks=False)
-            except (NotImplementedError, OSError) as exc:
-                if version.entry_type != "SYMLINK":
-                    raise ValidationError(f"chown failed: {exc}") from exc
+            uid = 0 if self.root_mode else version.uid
+            gid = 0 if self.root_mode else version.gid
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
         if version.mtime_ns is not None:
-            with contextlib.suppress(OSError):
-                os.utime(
-                    path,
-                    ns=(version.mtime_ns, version.mtime_ns),
-                    follow_symlinks=False,
-                )
-        if version.entry_type != "SYMLINK":
-            apply_acl(
-                path,
-                acl_type=version.acl_type,
-                blob=version.acl_blob,
-                is_dir=is_dir,
-                root_mode=self.root_mode,
+            os.utime(fd, ns=(version.mtime_ns, version.mtime_ns))
+        apply_acl(
+            fd, acl_type=version.acl_type, blob=version.acl_blob,
+            is_dir=is_dir, root_mode=self.root_mode,
+        )
+        if not verify_acl(
+            fd, acl_type=version.acl_type, blob=version.acl_blob,
+            is_dir=is_dir, root_mode=self.root_mode,
+        ):
+            raise ValidationError("ACL verification failed")
+        actual = stat.S_IMODE(os.fstat(fd).st_mode)
+        if actual != mode:
+            raise ValidationError(
+                f"mode verification failed: expected {mode:o}, got {actual:o}"
             )
-            if not verify_acl(
-                path,
-                acl_type=version.acl_type,
-                blob=version.acl_blob,
-                is_dir=is_dir,
-                root_mode=self.root_mode,
-            ):
-                raise ValidationError("ACL verification failed")
-            actual = stat.S_IMODE(os.lstat(path).st_mode)
-            if actual != mode:
-                raise ValidationError(
-                    f"mode verification failed: expected {mode:o}, got {actual:o}"
-                )
 
-    def _safe_target(self, root: Path, relative: bytes) -> Path:
-        parts = [part for part in relative.split(b"/") if part]
-        if any(part in (b".", b"..") for part in parts):
-            raise ValidationError("path escapes restore root")
-        target = root.joinpath(*(os.fsdecode(part) for part in parts))
-        resolved = target.resolve(strict=False)
-        if root != resolved and root not in resolved.parents:
-            raise ValidationError("path escapes restore root")
-        return target
+    def _apply_symlink_attrs(self, fd: int, name: str, version: EntryVersion) -> None:
+        if self.apply_owner or self.root_mode:
+            uid = 0 if self.root_mode else version.uid
+            gid = 0 if self.root_mode else version.gid
+            os.chown(name, uid, gid, dir_fd=fd, follow_symlinks=False)
+        if version.mtime_ns is not None:
+            os.utime(
+                name, ns=(version.mtime_ns, version.mtime_ns),
+                dir_fd=fd, follow_symlinks=False,
+            )
+
+
+def _entry_parts(path: bytes) -> tuple[bytes, ...]:
+    parts = tuple(part for part in path.split(b"/") if part)
+    if any(part in (b".", b"..") or b"\x00" in part for part in parts):
+        raise ValidationError("invalid restore path component")
+    return parts
+
+
+def _absolute_parts(path: Path) -> tuple[str, ...]:
+    if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
+        raise ValidationError("invalid absolute restore path")
+    return path.parts[1:]
+
+
+def _inode(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino
+
+
+@contextlib.contextmanager
+def _open_absolute(path: Path, *, create: bool) -> Iterator[int]:
+    parts = _absolute_parts(path)
+    fd = os.open("/", _DIRECTORY_FLAGS)
+    try:
+        with _open_directories(fd, parts, create=create) as target_fd:
+            yield target_fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _open_directories(
+    root_fd: int, parts: tuple[str, ...] | tuple[bytes, ...], *, create: bool
+) -> Iterator[int]:
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass  # The open below still refuses symlinks and files.
+                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _staging_directory(parent_fd: int) -> Iterator[int]:
+    name = f".nasb-restore-{uuid.uuid4().hex}"
+    os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+    try:
+        fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValidationError("restore staging directory is not private")
+            try:
+                yield fd
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink("entry", dir_fd=fd)
+        finally:
+            os.close(fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.rmdir(name, dir_fd=parent_fd)
 
 
 class RestoreContentReader:

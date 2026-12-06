@@ -27,7 +27,7 @@ from typing import Final
 from app.errors import SchemaVersionError
 
 #: Version of the SQLite schema, tracked in ``PRAGMA user_version``.
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 
 #: Version of the logical database format (used by cloud copies/catalogs).
 DB_FORMAT_VERSION: Final[int] = 1
@@ -476,6 +476,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=1,
         description="initial index + ledger schema",
         statements=DDL,
+    ),
+    Migration(
+        version=2,
+        description="persist strong manifest ciphertext identity",
+        statements=("ALTER TABLE objects ADD COLUMN ciphertext_sha256 TEXT NOT NULL DEFAULT ''",),
     ),
 )
 

@@ -150,6 +150,7 @@ class ObjectRecord:
     ciphertext_size: int = 0
     ciphertext_sha1: str = ""
     verified_at_ns: int | None = None
+    ciphertext_sha256: str = ""
 
 
 class DiffClass(StrEnum):
@@ -357,6 +358,7 @@ def _object_record(row: sqlite3.Row) -> ObjectRecord:
         pick_code=row["pick_code"],
         ciphertext_size=int(row["ciphertext_size"]),
         ciphertext_sha1=str(row["ciphertext_sha1"]),
+        ciphertext_sha256=str(row["ciphertext_sha256"]),
         verified_at_ns=row["verified_at_ns"],
     )
 
@@ -766,8 +768,8 @@ class IndexStore:
             INSERT INTO objects(
                 object_id, object_kind, layout_version, remote_parent_id,
                 remote_file_id, remote_name, pick_code, ciphertext_size,
-                ciphertext_sha1, verified_at_ns
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ciphertext_sha1, verified_at_ns, ciphertext_sha256
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(object_id) DO UPDATE SET
                 object_kind = excluded.object_kind,
                 layout_version = excluded.layout_version,
@@ -777,6 +779,7 @@ class IndexStore:
                 pick_code = excluded.pick_code,
                 ciphertext_size = excluded.ciphertext_size,
                 ciphertext_sha1 = excluded.ciphertext_sha1,
+                ciphertext_sha256 = excluded.ciphertext_sha256,
                 verified_at_ns = excluded.verified_at_ns
         """
         upserted = 0
@@ -803,6 +806,7 @@ class IndexStore:
                         int(item.ciphertext_size),
                         item.ciphertext_sha1,
                         item.verified_at_ns,
+                        item.ciphertext_sha256,
                     )
                 )
                 if len(batch) >= batch_size:
@@ -816,7 +820,7 @@ class IndexStore:
         row = self._conn(conn).execute(
             "SELECT object_id, object_kind, layout_version, remote_parent_id, "
             "remote_file_id, remote_name, pick_code, ciphertext_size, "
-            "ciphertext_sha1, verified_at_ns FROM objects WHERE object_id = ?",
+            "ciphertext_sha1, verified_at_ns, ciphertext_sha256 FROM objects WHERE object_id = ?",
             (object_id,),
         ).fetchone()
         return _object_record(row) if row is not None else None
@@ -827,7 +831,7 @@ class IndexStore:
         row = self._conn(conn).execute(
             "SELECT object_id, object_kind, layout_version, remote_parent_id, "
             "remote_file_id, remote_name, pick_code, ciphertext_size, "
-            "ciphertext_sha1, verified_at_ns FROM objects "
+            "ciphertext_sha1, verified_at_ns, ciphertext_sha256 FROM objects "
             "WHERE remote_file_id = ? ORDER BY object_id LIMIT 1",
             (remote_file_id,),
         ).fetchone()
@@ -845,7 +849,7 @@ class IndexStore:
         sql = (
             "SELECT object_id, object_kind, layout_version, remote_parent_id, "
             "remote_file_id, remote_name, pick_code, ciphertext_size, "
-            "ciphertext_sha1, verified_at_ns FROM objects"
+            "ciphertext_sha1, verified_at_ns, ciphertext_sha256 FROM objects"
         )
         params: list[Any] = []
         if after_id is not None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 import time
 import uuid
@@ -22,7 +24,6 @@ from app.database.manager import Database
 from app.restore.engine import RestoreContentReader, RestoreExecutor
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout
-from app.snapshot.stream import derive_repo_key
 from app.snapshot.zfs import ZfsAdapter
 from tests.fake115 import Fake115Config, Fake115Server
 
@@ -111,10 +112,11 @@ def env(tmp_path):
     layout = RemoteLayout.ensure(
         storage=storage, ledger=ledger, repo_id="backuprepo", root_id=root.file_id
     )
-    repo_key = derive_repo_key(b"m" * 32, "backuprepo")
+    repo_key = b"m" * 32
     settings = base
     settings = replace(
         settings,
+        cloud115=cloud,
         zfs=zfs_settings,
         retention=RetentionSettings(
             rollback_window_seconds=0,
@@ -181,6 +183,62 @@ def _live_tree(env):
         b"sp ace.txt": b"space",
         b"bad-\xff": b"binary-name",
     }
+
+
+def test_cli_remote_recovery_needs_only_115_folder_and_dataset_key(env, monkeypatch, capsys):
+    from app import cli
+
+    env["adapter"].runner.set_live_tree("tank/data", {b"proof.txt": b"one"})
+    first = run_backup(env)
+    env["adapter"].runner.set_live_tree("tank/data", {b"proof.txt": b"two"})
+    second = run_backup(env)
+    assert second.generation == first.generation + 1
+
+    fresh = env["tmp"] / "fresh-host"
+    settings = env["settings"]
+    fresh_paths = replace(settings.paths, **{
+        name: fresh / name for name in ("data_dir", "database_dir", "log_dir", "temp_dir", "state_dir", "secret_dir")
+    })
+    monkeypatch.setattr(cli, "load_settings", lambda _: replace(settings, paths=fresh_paths))
+    destination = fresh / "restored"
+    command = [
+        "restore", "run", "--remote-root-id", env["layout"].root_id,
+        "--key-stdin", "--target", str(destination),
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO("42" * 32 + "\n"))
+    assert cli.main(command) == 2
+    assert not destination.exists()
+    capsys.readouterr()
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(env["repo_key"].hex() + "\n"))
+    assert cli.main(command) == 0
+    assert (destination / "proof.txt").read_bytes() == b"two"
+    assert "rollback" in capsys.readouterr().err
+    for name in ("repositories.json", "dataset-keys.json", "local-key"):
+        assert not (fresh_paths.state_dir / name).exists()
+    assert not list(fresh_paths.temp_dir.iterdir())
+
+    # A second fresh host operation can rebuild its GC candidate set from the
+    # remote chain. A preview must not retire even a known superseded catalog.
+    gc = ["remote", "gc", "--remote-root-id", env["layout"].root_id, "--key-stdin"]
+    catalog_names = lambda: {item.name for item in env["storage"].list_folder(env["layout"].catalogs_id)}
+    original = catalog_names()
+    monkeypatch.setattr("sys.stdin", io.StringIO(env["repo_key"].hex() + "\n"))
+    assert cli.main(gc) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["dry_run"] and preview["examined"] > 0 and preview["deleted"] == 0
+    assert catalog_names() == original
+    monkeypatch.setattr("sys.stdin", io.StringIO(env["repo_key"].hex() + "\n"))
+    assert cli.main([*gc, "--confirm-remote-gc"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert not report["dry_run"] and report["generation"] == second.generation
+    assert report["waiting"] > 0  # deletion must be confirmed separately
+    assert catalog_names() != original
+    monkeypatch.setattr("sys.stdin", io.StringIO(env["repo_key"].hex() + "\n"))
+    assert cli.main([*gc, "--confirm-remote-gc"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["deleted"] > 0
+    assert not (fresh_paths.state_dir / "repositories.json").exists()
 
 
 def test_backup_then_restore_and_incremental(env):

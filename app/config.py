@@ -105,6 +105,12 @@ class WebSettings:
     max_request_bytes: int = 2 * MIB
     scheduler_enabled: bool = True
     scheduler_poll_seconds: float = 15.0
+    restore_root: Path = Path("/restore")
+
+    def __post_init__(self) -> None:
+        root = self.restore_root
+        if root.anchor != "/" or root == Path("/") or ".." in root.parts or "\x00" in str(root):
+            raise ConfigError("web.restore_root must be an absolute directory other than /")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,15 +154,7 @@ class ZfsSettings:
     command_timeout_seconds: float = 60.0
     snapdir_required: bool = True
     mount_root: Path | None = None
-    snapshot_access: str = "auto"  # auto | local | nfs | ssh
-    nfs_mount_root: Path | None = None
-    ssh_mount_root: Path | None = None
     mock: bool = False
-    ssh_target: str = ""
-    ssh_port: int = 22
-    ssh_identity_file: Path | None = None
-    ssh_known_hosts: Path | None = None
-    ssh_strict_host_key: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +240,7 @@ class Settings:
                 "secure_cookies": self.web.secure_cookies,
                 "scheduler_enabled": self.web.scheduler_enabled,
                 "scheduler_poll_seconds": self.web.scheduler_poll_seconds,
+                "restore_root": str(self.web.restore_root),
             },
             "cloud115": {
                 "app_id": self.cloud115.app_id,
@@ -259,10 +258,7 @@ class Settings:
                 "snapshot_prefix": self.zfs.snapshot_prefix,
                 "hold_tag": self.zfs.hold_tag,
                 "mock": self.zfs.mock,
-                "snapshot_access": self.zfs.snapshot_access,
-                "nfs_mount_root": str(self.zfs.nfs_mount_root) if self.zfs.nfs_mount_root else "",
-                "ssh_mount_root": str(self.zfs.ssh_mount_root) if self.zfs.ssh_mount_root else "",
-                "ssh_target": self.zfs.ssh_target,
+                "mount_root": str(self.zfs.mount_root) if self.zfs.mount_root else "",
                 "ssh_port": self.zfs.ssh_port,
             },
             "retention": {
@@ -317,6 +313,7 @@ _ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "NASB_WEB_MAX_REQUEST_BYTES": ("web", "max_request_bytes"),
     "NASB_WEB_SCHEDULER_ENABLED": ("web", "scheduler_enabled"),
     "NASB_WEB_SCHEDULER_POLL_SECONDS": ("web", "scheduler_poll_seconds"),
+    "NASB_WEB_RESTORE_ROOT": ("web", "restore_root"),
     "NASB_115_APP_ID": ("cloud115", "app_id"),
     "NASB_115_APP_SECRET": ("cloud115", "app_secret"),
     "NASB_115_REDIRECT_URI": ("cloud115", "redirect_uri"),
@@ -398,6 +395,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         max_request_bytes=_int(
             _get(web_raw, "max_request_bytes", 2 * MIB), "web.max_request_bytes", 1024
         ),
+        restore_root=Path(str(_get(web_raw, "restore_root", "/restore"))),
     )
 
     cloud_raw = raw.get("115", {})
@@ -511,39 +509,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         ),
         snapdir_required=_bool(_get(zfs_raw, "snapdir_required", True), "zfs.snapdir_required"),
         mount_root=_path(mount_root_raw, base) if mount_root_raw else None,
-        snapshot_access=str(_get(zfs_raw, "snapshot_access", "auto")).lower(),
-        nfs_mount_root=(
-            _path(_get(zfs_raw, "nfs_mount_root", ""), base)
-            if _get(zfs_raw, "nfs_mount_root", "")
-            else None
-        ),
-        ssh_mount_root=(
-            _path(_get(zfs_raw, "ssh_mount_root", ""), base)
-            if _get(zfs_raw, "ssh_mount_root", "")
-            else None
-        ),
         mock=_bool(_get(zfs_raw, "mock", False), "zfs.mock"),
-        ssh_target=str(_get(zfs_raw, "ssh_target", "")),
-        ssh_port=_int(_get(zfs_raw, "ssh_port", 22), "zfs.ssh_port", 1),
-        ssh_identity_file=(
-            _path(_get(zfs_raw, "ssh_identity_file", ""), base)
-            if _get(zfs_raw, "ssh_identity_file", "")
-            else None
-        ),
-        ssh_known_hosts=(
-            _path(_get(zfs_raw, "ssh_known_hosts", ""), base)
-            if _get(zfs_raw, "ssh_known_hosts", "")
-            else None
-        ),
-        ssh_strict_host_key=_bool(
-            _get(zfs_raw, "ssh_strict_host_key", True), "zfs.ssh_strict_host_key"
-        ),
     )
-    if zfs.snapshot_access not in {"auto", "local", "nfs", "ssh"}:
-        raise ConfigError(
-            "zfs.snapshot_access must be one of auto, local, nfs, ssh"
-        )
-
     retention_raw = raw.get("retention", {})
     max_remote = retention_raw.get("max_remote_snapshots")
     if max_remote is not None and str(max_remote).strip().lower() in {"", "none", "null"}:

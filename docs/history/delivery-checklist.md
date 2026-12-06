@@ -1,6 +1,8 @@
 # NAS 115 Backup — 交付核对 Checklist
 
-依据：[需求文档.md](需求文档.md)（v2.5）。状态说明：
+> 历史交付记录，非当前部署指南。当前部署及验收以 [部署](../DEPLOYMENT.md) 和 [边界测试](../BOUNDARY_TESTS.md) 为准，下面的旧模式与成绩不能证明当前部署已验收。
+
+依据：[历史需求 v2.5](requirements-v2.5.md)。状态说明：
 
 - ✅ 已实现并有对应测试/真机证据
 - 🟡 已实现但只完成部分验证，或真机拓扑未覆盖
@@ -35,12 +37,12 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 |---|---|---|
 | Python 服务代码 | ✅ | `app/` |
 | 单元/集成测试 | ✅ | `tests/`，293 passed |
-| Dockerfile | ✅ | [Dockerfile](Dockerfile)；`docker build -t nasbackup:delivery .` 成功 |
-| Docker Compose | ✅ | [docker-compose.yml](docker-compose.yml)，`docker compose config` 通过 |
-| 部署环境变量 | ✅ | [.env.example](.env.example)，仅发布地址/端口两项 |
-| 配置示例 | ✅ | [config/config.example.toml](config/config.example.toml) |
-| 边界/测试矩阵 | ✅ | [docs/BOUNDARY_CASES.md](docs/BOUNDARY_CASES.md)、[docs/BOUNDARY_TEST_MATRIX.md](docs/BOUNDARY_TEST_MATRIX.md) |
-| zfsbox 测试说明 | ✅ | [zfs.md](zfs.md)、`tests/integration/test_zfsbox_remote.py` |
+| Dockerfile | ✅ | 当时的 `Dockerfile`；`docker build -t nasbackup:delivery .` 成功 |
+| Docker Compose | ✅ | 当时的 `docker-compose.yml`；`docker compose config` 通过 |
+| 部署环境变量 | ✅ | 当时的 `.env.example`；仅发布地址/端口两项 |
+| 配置示例 | ✅ | 当时的 `config/config.example.toml` |
+| 边界/测试矩阵 | ✅ | [边界情况记录](boundary-cases.md)、[历史测试矩阵](boundary-test-matrix.md) |
+| zfsbox 测试说明 | ✅ | 当时的 `zfs.md` 和 `tests/integration/test_zfsbox_remote.py`；两者已移除 |
 | 完整主机 ZFS 测试 | ✅ | `scripts/full_zfs_delivery_test.py`；新测试容器挂载 `/data`、`/backup`、快照视图 |
 | 真实浏览器 UI 验收 | ✅ | `scripts/ui_browser_acceptance.py`；Chromium 逐页操作，含 token 导入/任务/快照/恢复/下载/退出 |
 | SMTP 配置/通知 | ✅ | Web `/settings`；`app/web/alerts.py` |
@@ -326,6 +328,8 @@ SMTP 真实网关：应用 AlertService 测试发送成功
 
 ### Compose 只暴露两个进入 Web 的参数
 
+以下为历史宿主 Compose 参数。
+
 ```bash
 NASB_WEB_PUBLISH_ADDR=127.0.0.1
 NASB_WEB_PORT=8787
@@ -384,4 +388,3 @@ Compose 不再向容器传应用环境变量。以下均在 Web `/settings` 配�
 - [x] 真实浏览器 UI（本机 ZFS + 真实 115）：通过
 - [ ] 真实 TrueNAS 生产部署/百万规模：**待执行**
 - [ ] 生产上线：**暂不签字，完成第 17 节 1–4 项后验收**
-

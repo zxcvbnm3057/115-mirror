@@ -228,7 +228,7 @@ def validate_snapshot_component(value: str, *, field: str = "snapshot name") -> 
         raise ValidationError(f"{field} must not start with '-'")
     if _has_forbidden_control(value):
         raise ValidationError(f"{field} must not contain whitespace or control characters")
-    if any(ch in value for ch in "/@#") or "\x00" in value:
+    if any(ch in value for ch in "/@#,%") or "\x00" in value:
         raise ValidationError(f"{field} contains a forbidden character")
     if value in {".", ".."}:
         raise ValidationError(f"{field} must not be '.' or '..'")
@@ -496,12 +496,6 @@ class ZfsAdapter:
         device_path: Path = Path("/dev/zfs"),
     ) -> None:
         self.settings = settings
-        if settings.ssh_target and os.environ.get("NASB_ZFS_SSH_TEST") != "1":
-            raise ZfsEnvironmentError(
-                "SSH ZFS transport is test-only (zfsbox); it is disabled in "
-                "production. Use local /dev/zfs or a production-supported "
-                "deployment path."
-            )
         self.dataset = settings.dataset
         self.hold_tag = settings.hold_tag
         self.prefix = settings.snapshot_prefix
@@ -528,36 +522,7 @@ class ZfsAdapter:
     def _invoke(
         self, args: Sequence[str], *, timeout: float | None = None
     ) -> CommandResult:
-        if self.settings.ssh_target:
-            ssh: list[str] = [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "LogLevel=ERROR",
-                "-o",
-                "ConnectTimeout=15",
-                "-p",
-                str(self.settings.ssh_port),
-            ]
-            if self.settings.ssh_identity_file is not None:
-                ssh += ["-i", os.fspath(self.settings.ssh_identity_file)]
-            if self.settings.ssh_known_hosts is not None:
-                ssh += [
-                    "-o",
-                    f"UserKnownHostsFile={os.fspath(self.settings.ssh_known_hosts)}",
-                ]
-            if not self.settings.ssh_strict_host_key:
-                ssh += ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
-            ssh += [
-                self.settings.ssh_target,
-                "--",
-                self.binary,
-                *(str(arg) for arg in args),
-            ]
-            argv = tuple(ssh)
-        else:
-            argv = (self.binary, *(str(arg) for arg in args))
+        argv = (self.binary, *(str(arg) for arg in args))
         if any("\x00" in arg for arg in argv):
             raise ZfsError("refusing to execute a command containing NUL")
         return self.runner.run(
@@ -667,12 +632,7 @@ class ZfsAdapter:
             "binary": self.binary,
             "mock": bool(self.settings.mock),
             "device_path": str(self.device_path),
-            "device_present": bool(
-                self.settings.mock
-                or self.settings.ssh_target
-                or self.device_path.exists()
-            ),
-            "ssh_target": self.settings.ssh_target,
+            "device_present": bool(self.settings.mock or self.device_path.exists()),
             "dataset": self.dataset,
         }
         try:
@@ -711,15 +671,11 @@ class ZfsAdapter:
         Environment problems are collected in ``problems`` and never raised.
         """
         problems: list[str] = []
-        device_present = bool(
-            self.settings.mock
-            or self.settings.ssh_target
-            or self.device_path.exists()
-        )
+        device_present = bool(self.settings.mock or self.device_path.exists())
         if not device_present:
             problems.append(
-                f"ZFS device {self.device_path} is missing; pass it to the "
-                "container (privileged: true) or fix the deployment"
+                f"ZFS device {self.device_path} is missing; check the runtime's "
+                "device access and the host's ZFS delegation configuration"
             )
 
         zfs_version = ""
@@ -804,9 +760,9 @@ class ZfsAdapter:
         except ZfsError as exc:
             problems.append(f"cannot read dataset snapdir: {exc.message}")
 
-        snapshot_dir_readable = bool(self.settings.ssh_target)
+        snapshot_dir_readable = False
         snapshot_path: Path | None = None
-        if not self.settings.ssh_target and mountpoint and os.path.isabs(mountpoint):
+        if mountpoint and os.path.isabs(mountpoint):
             snapshot_path = Path(mountpoint) / ".zfs" / "snapshot"
             try:
                 snapshot_dir_readable = snapshot_path.is_dir() and os.access(
@@ -815,7 +771,7 @@ class ZfsAdapter:
             except OSError:
                 snapshot_dir_readable = False
 
-        if require_snapshot_dir and not self.settings.ssh_target:
+        if require_snapshot_dir:
             if self.settings.snapdir_required and snapdir == "disabled":
                 problems.append(
                     f"dataset {dataset!r} has snapdir=disabled; set snapdir=hidden "
@@ -880,7 +836,7 @@ class ZfsAdapter:
             self.ensure_hold(info.full_name)
         except ZfsError as hold_error:
             with contextlib.suppress(ZfsError):
-                self._run(["destroy", info.full_name])
+                self.destroy_snapshot(info, expected_guid=info.guid)
             raise ZfsHoldError(
                 f"cannot pin snapshot {info.full_name}: {hold_error.message}",
                 details=hold_error.details,
@@ -1063,6 +1019,7 @@ class ZfsAdapter:
         tag: str | None = None,
         *,
         allow_foreign: bool = False,
+        expected_guid: str | None = None,
     ) -> None:
         """Release a hold; idempotent when the tag is already absent.
 
@@ -1076,7 +1033,13 @@ class ZfsAdapter:
                 f"refusing to release foreign hold tag {hold_tag!r} on "
                 f"{full_name}; pass allow_foreign=True to override"
             )
-        current = self.holds(full_name)
+        if expected_guid is not None:
+            info = self.get_snapshot(full_name)
+            if info is None or info.guid != expected_guid:
+                raise ZfsError(f"snapshot {full_name} identity changed before hold release")
+            current = info.holds
+        else:
+            current = self.holds(full_name)
         if hold_tag not in current:
             return
         try:
@@ -1148,6 +1111,7 @@ class ZfsAdapter:
         *,
         release_ours: bool = True,
         expected_guid: str | None = None,
+        require_hold: bool = False,
     ) -> None:
         """Release the task hold (when requested) then destroy one snapshot.
 
@@ -1162,9 +1126,13 @@ class ZfsAdapter:
                 f"snapshot {full_name} GUID mismatch: expected {expected_guid!r}, "
                 f"found {info.guid!r}"
             )
+        if set(info.holds) - {self.hold_tag}:
+            raise ZfsError(f"refusing to clean up snapshot {full_name}; it has foreign holds")
+        if require_hold and self.hold_tag not in info.holds:
+            raise ZfsError(f"refusing to clean up snapshot {full_name}; task hold is missing")
         if release_ours and self.hold_tag in info.holds:
-            self.release(full_name, self.hold_tag)
-        self.destroy_snapshot(full_name, require_ours=False)
+            self.release(full_name, self.hold_tag, expected_guid=info.guid)
+        self.destroy_snapshot(full_name, require_ours=False, expected_guid=info.guid)
 
     # -- diff -------------------------------------------------------------
 
@@ -1183,53 +1151,13 @@ class ZfsAdapter:
 
     # -- mount paths ------------------------------------------------------
 
-    def _snapshot_view_roots(self) -> list[tuple[str, Path]]:
-        """Return configured snapshot-view roots in adaptive preference order."""
-        mode = self.settings.snapshot_access
-        if mode not in {"auto", "local", "nfs", "ssh"}:
-            raise ZfsEnvironmentError(
-                f"unsupported zfs.snapshot_access {mode!r}; expected auto/local/nfs/ssh"
-            )
-        candidates: list[tuple[str, Path]] = []
-        if mode in {"auto", "nfs"}:
-            if self.settings.nfs_mount_root is not None:
-                candidates.append(("nfs", self.settings.nfs_mount_root))
-            elif mode == "nfs":
-                raise ZfsEnvironmentError(
-                    "zfs.snapshot_access=nfs requires zfs.nfs_mount_root"
-                )
-        if mode in {"auto", "ssh"}:
-            if self.settings.ssh_mount_root is not None:
-                candidates.append(("ssh", self.settings.ssh_mount_root))
-            elif mode == "ssh":
-                raise ZfsEnvironmentError(
-                    "zfs.snapshot_access=ssh requires zfs.ssh_mount_root"
-                )
-        if mode in {"auto", "local"}:
-            candidates.append(("local", Path(self._effective_mountpoint())))
-        seen: set[Path] = set()
-        unique: list[tuple[str, Path]] = []
-        for label, root in candidates:
-            normalized = Path(os.path.realpath(root))
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-            unique.append((label, root))
-        return unique
-
     def snapshot_mount_path(
         self,
         snapshot: str | SnapshotInfo,
         *,
         subdir: bytes | str | None = None,
     ) -> Path:
-        """Return a readable snapshot path through local/NFS/SSH view roots.
-
-        ``zfs.snapshot_access=auto`` tries NFS, then SSHFS, then local.  The
-        first root containing ``<root>/.zfs/snapshot/<name>`` wins; this lets a
-        deployment use direct NFS when available and fall back to a remote
-        shell-user SSH mount without changing the backup job.
-        """
+        """Return a readable snapshot from the local read-only dataset mount."""
         dataset, name, _ = self._resolve_snapshot(snapshot)
         if self.settings.snapdir_required:
             snapdir = self.get_property(dataset, "snapdir").strip()
@@ -1239,28 +1167,17 @@ class ZfsAdapter:
                     "entry <mountpoint>/.zfs/snapshot is unavailable. Set "
                     "snapdir=hidden (or visible) and restart the container."
                 )
-        attempts: list[str] = []
-        for label, mount_root in self._snapshot_view_roots():
-            snap_parent = Path(mount_root) / ".zfs" / "snapshot"
-            root = snap_parent / name
-            attempts.append(f"{label}:{root}")
-            if not os.path.isdir(root):
-                continue
-            if not os.access(root, os.R_OK | os.X_OK):
-                attempts[-1] += " (not readable)"
-                continue
-            root_real = Path(os.path.realpath(root))
-            parent_real = Path(os.path.realpath(snap_parent))
-            if not _is_within(root_real, parent_real):
-                attempts[-1] += " (symlink escape)"
-                continue
-            if subdir is None or subdir == b"" or subdir == "":
-                return root
-            return self._resolve_subdir(root, root_real, subdir)
-        raise ZfsPathError(
-            "snapshot directory is missing or unreadable; tried: "
-            + ", ".join(attempts)
-        )
+        snap_parent = Path(self._effective_mountpoint()) / ".zfs" / "snapshot"
+        root = snap_parent / name
+        if not os.path.isdir(root) or not os.access(root, os.R_OK | os.X_OK):
+            raise ZfsPathError(f"snapshot directory is missing or unreadable: {root}")
+        root_real = Path(os.path.realpath(root))
+        parent_real = Path(os.path.realpath(snap_parent))
+        if not _is_within(root_real, parent_real):
+            raise ZfsPathError(f"snapshot directory escapes its local mount: {root}")
+        if not subdir:
+            return root
+        return self._resolve_subdir(root, root_real, subdir)
 
     def _resolve_subdir(self, root: Path, root_real: Path, subdir: bytes | str) -> Path:
         raw = subdir if isinstance(subdir, bytes) else os.fsencode(subdir)

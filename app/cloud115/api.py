@@ -1,6 +1,6 @@
 """Typed client for the 115 Open API.
 
-Only endpoints documented in ``115/*.txt`` are used.  The client:
+Only endpoints documented in ``docs/reference/115/*.txt`` are used.  The client:
 
 * keeps 115 IDs as strings;
 * refreshes OAuth credentials through :class:`TokenManager`;
@@ -496,14 +496,18 @@ class Open115Client:
             "asc": 1 if ascending else 0,
         }
         payload = self._call("GET", "/open/ufile/files", params=params, idempotent=True)
-        items = payload.get("data") or []
-        if not isinstance(items, list):
+        items = payload.get("data")
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
             raise UpstreamError("115 folder listing is malformed")
         entries = tuple(
-            self._entry_from_list_item(item) for item in items if isinstance(item, dict)
+            self._entry_from_list_item(item) for item in items
         )
         total_value = payload.get("count")
-        total = as_int(total_value) if total_value is not None else None
+        if total_value is not None and (
+            not str(total_value).isascii() or not str(total_value).isdigit()
+        ):
+            raise UpstreamError("115 folder listing count is malformed")
+        total = int(total_value) if total_value is not None else None
         return FilePage(entries=entries, total=total, offset=max(0, int(offset)), limit=limit)
 
     def iter_folder(
@@ -511,8 +515,20 @@ class Open115Client:
     ) -> Iterator[DriveEntry]:
         offset = 0
         seen: set[str] = set()
+        expected_total: int | None = None
         while True:
             page = self.list_files(parent_id, limit=page_size, offset=offset, order=order)
+            end = offset + len(page.entries)
+            if page.total is not None:
+                if (
+                    (expected_total is not None and page.total != expected_total)
+                    or end > page.total
+                    or (not page.entries and end < page.total)
+                ):
+                    raise UpstreamError("115 folder listing changed or is incomplete")
+                expected_total = page.total
+            elif expected_total is not None:
+                raise UpstreamError("115 folder listing omitted its count during pagination")
             for entry in page.entries:
                 if entry.file_id in seen:
                     raise UpstreamError(
@@ -523,9 +539,7 @@ class Open115Client:
                 yield entry
             if not page.has_more:
                 return
-            offset += len(page.entries)
-            if page.total is not None and offset >= page.total:
-                return
+            offset = end
 
     def list_all(self, parent_id: str, *, page_size: int = 1150) -> list[DriveEntry]:
         return list(self.iter_folder(parent_id, page_size=page_size))

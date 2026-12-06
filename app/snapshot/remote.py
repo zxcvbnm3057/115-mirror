@@ -3,7 +3,7 @@
 The remote catalog is the commit record.  A publication uploads
 
 1. manifests for new recovery points,
-2. an encrypted (or explicitly unencrypted) SQLite consistency copy,
+2. an encrypted SQLite consistency copy,
 3. the catalog that references them,
 
 and only then switches the local index.  Merging evicts recovery points from
@@ -18,17 +18,16 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
-import os
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from app.cloud115.errors import RemoteNotFoundError
 from app.config import RetentionSettings
 from app.core.contracts import ObjectStorage, RemoteFileInfo
-from app.database.index import EntryVersion, IndexStore, SnapshotRecord
+from app.database.index import EntryVersion, IndexStore, ObjectRecord, SnapshotRecord
 from app.database.ledger import (
     CatalogCommit,
     GcCandidate,
@@ -55,6 +54,7 @@ from app.snapshot.catalog import (
     CatalogSnapshot,
     ManifestEntry,
     ManifestInfo,
+    ManifestReader,
     ManifestWriter,
     ObjectRef,
     entry_to_dict,
@@ -64,12 +64,14 @@ from app.snapshot.layout import (
     catalog_name,
     database_backup_name,
     manifest_name,
+    object_name,
+    object_shard,
     parse_catalog_generation,
+    retirement_name,
 )
 from app.snapshot.stream import (
     EncryptedPayloadSource,
     decrypt_file,
-    stream_identity,
 )
 from app.utils.atomic import FileLock
 from app.utils.streams import FilePayloadSource
@@ -80,6 +82,11 @@ logger = logging.getLogger(__name__)
 CATALOG_OBJECT_PREFIX = "catalog:"
 DB_BACKUP_OBJECT_PREFIX = "dbbackup:"
 MANIFEST_SUFFIX = ".bin"
+CATALOG_HEAD_CONFIG = "authenticated_catalog_head"
+
+
+def repository_lock_path(ledger: LedgerStore) -> Path:
+    return ledger.db.path.with_name(f"{ledger.db.path.name}.remote.lock")
 
 
 class DeletionVerdict:
@@ -128,6 +135,7 @@ class LoadedCatalog:
     info: RemoteFileInfo
     sha1: str
     size: int
+    digest: str
 
     @property
     def generation(self) -> int:
@@ -210,9 +218,12 @@ class RemoteSnapshotService:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.retention = retention or RetentionSettings()
-        self.codec = codec or CatalogCodec(None, allow_plaintext=True)
+        self.codec = codec or CatalogCodec(None)
         self.verifier = deletion_verifier or StrictDeletionVerifier()
-        self.lock_path = Path(lock_path) if lock_path else self.work_dir / f"{repo_id}.lock"
+        self.lock_path = (
+            Path(lock_path) if lock_path else
+            repository_lock_path(ledger)
+        )
         self._clock = clock or (lambda: utc_now_ns() / 1_000_000_000)
         self._sleep = sleep or (lambda _seconds: None)
         self._fault_hook = fault_hook
@@ -235,31 +246,244 @@ class RemoteSnapshotService:
         return value
 
     # ---------------------------------------------------------- remote state
+    def _require_key(self) -> bytes:
+        key = self.codec.key
+        if key is None:
+            raise BlockedError("remote snapshot operations require a repository key")
+        return key
+
+    @staticmethod
+    def _list_catalog_entries(storage: ObjectStorage, layout: RemoteLayout) -> list[RemoteFileInfo]:
+        entries: dict[int, RemoteFileInfo] = {}
+        file_ids: set[str] = set()
+        for entry in storage.list_folder(layout.catalogs_id):
+            generation = parse_catalog_generation(entry.name)
+            if generation is None:
+                continue
+            if (
+                entry.is_folder or not entry.file_id or entry.file_id in file_ids
+                or entry.parent_id != layout.catalogs_id
+                or generation < 1 or entry.name != catalog_name(generation)
+                or generation in entries
+            ):
+                raise IntegrityError("remote catalog listing contains an ambiguous identity")
+            entries[generation] = entry
+            file_ids.add(entry.file_id)
+        return [entries[generation] for generation in sorted(entries)]
+
     def list_remote_catalogs(self) -> list[RemoteFileInfo]:
-        entries = [
-            entry
-            for entry in self.storage.list_folder(self.layout.catalogs_id)
-            if not entry.is_folder and parse_catalog_generation(entry.name) is not None
-        ]
-        return sorted(
-            entries, key=lambda entry: parse_catalog_generation(entry.name) or 0
-        )
+        return self._list_catalog_entries(self.storage, self.layout)
+
+    @classmethod
+    def discover_layout(
+        cls, *, storage: ObjectStorage, root_id: str, codec: CatalogCodec,
+    ) -> RemoteLayout:
+        """Resolve the repository identity from the newest visible authenticated commit."""
+        if codec.key is None:
+            raise BlockedError("remote snapshot operations require a repository key")
+        layout = RemoteLayout.discover(storage=storage, root_id=root_id)
+        entries = cls._list_catalog_entries(storage, layout)
+        if not entries:
+            raise NotFoundError("no committed catalog is visible at the repository locator")
+        selected = entries[-1]
+        blob = cls._read_catalog_bytes(storage, selected)
+        catalog = codec.decode(blob)
+        if (catalog.layout_ids != layout.identity()
+                or catalog.generation != parse_catalog_generation(selected.name)):
+            raise IntegrityError("catalog does not authenticate the discovered repository layout")
+        return replace(layout, repo_id=catalog.repo_id, discovery_head=(
+            catalog.generation, catalog.commit_id, hashlib.sha256(blob).hexdigest(),
+        ))
 
     def load_catalog(self, generation: int | None = None) -> LoadedCatalog | None:
+        self._require_key()
         catalogs = self.list_remote_catalogs()
-        if not catalogs:
+        if generation is not None:
+            for selected in catalogs:
+                if selected.name == catalog_name(generation):
+                    return self._load_catalog_entry(selected)
             return None
-        selected: RemoteFileInfo | None = None
-        if generation is None:
-            selected = catalogs[-1]
-        else:
-            for entry in catalogs:
-                if parse_catalog_generation(entry.name) == int(generation):
-                    selected = entry
-                    break
-            if selected is None:
-                return None
-        blob = self.storage.download_bytes(
+        observed = self._get_observed_head()
+        loaded = self._load_catalog_head(catalogs)
+        if loaded is not None and (observed is None or loaded.generation > observed[0]):
+            self._remember_observed_head(loaded, observed)
+        return loaded
+
+    def _load_catalog_head(self, catalogs: Sequence[RemoteFileInfo]) -> LoadedCatalog | None:
+        observed = self._get_observed_head()
+        meta = self.index.meta()
+        published = self.ledger.latest_commit(published_only=True)
+        discovered = self.layout.discovery_head
+        floor = max(
+            meta.generation, published.generation if published else 0,
+            observed[0] if observed else 0,
+            discovered[0] if discovered else 0,
+        )
+        remote_generation = parse_catalog_generation(catalogs[-1].name) if catalogs else 0
+        assert remote_generation is not None
+        if remote_generation < floor:
+            raise BlockedError(
+                f"remote catalog head {remote_generation} is below trusted generation {floor}; "
+                "possible rollback or incomplete listing"
+            )
+        if not catalogs:
+            if self._retirement_entries():
+                raise BlockedError("retirement history exists but no active catalog is visible")
+            return None
+        loaded = self._load_catalog_entry(catalogs[-1])
+        by_name = {entry.name: entry for entry in catalogs}
+        ancestor = loaded
+        while floor and ancestor.generation > floor:
+            prev = ancestor.catalog.prev_catalog
+            expected_name = catalog_name(ancestor.generation - 1)
+            entry = by_name.get(expected_name)
+            if prev is None:
+                raise BlockedError("cannot authenticate remote catalog ancestry to the trusted head")
+            if entry is None:
+                checkpoints = self._retirement_entries()
+                retired = checkpoints.get(ancestor.generation - 1)
+                if retired is None:
+                    raise BlockedError("cannot authenticate remote catalog ancestry to the trusted head")
+                ancestor = self._load_retirement(retired, prev)
+            else:
+                ancestor = self._load_catalog_entry(entry)
+            if not _same_object_ref(_catalog_ref(ancestor), prev):
+                raise BlockedError("remote catalog predecessor identity does not match")
+        if ancestor.generation == meta.generation and ancestor.catalog.commit_id != meta.commit_id:
+            raise BlockedError("remote catalog commit does not match the trusted local index")
+        if published and ancestor.generation == published.generation and ancestor.catalog.commit_id != published.commit_id:
+            raise BlockedError("remote catalog commit does not match the published ledger commit")
+        if observed and ancestor.generation == observed[0] and (
+            ancestor.catalog.commit_id != observed[1] or ancestor.digest != observed[2]
+        ):
+            raise BlockedError("remote catalog commit does not match the last authenticated head")
+        if discovered and ancestor.generation == discovered[0] and (
+            ancestor.catalog.commit_id != discovered[1] or ancestor.digest != discovered[2]
+        ):
+            raise BlockedError("remote catalog changed since repository discovery")
+        return loaded
+
+    def _retirement_entries(self) -> dict[int, RemoteFileInfo]:
+        entries: dict[int, RemoteFileInfo] = {}
+        ids: set[str] = set()
+        for entry in self.storage.list_folder(self.layout.catalogs_id):
+            stem, sep, suffix = entry.name.rpartition(".")
+            if not sep or suffix != "retired" or not stem.isascii() or not stem.isdigit():
+                continue
+            generation = int(stem)
+            if (generation < 1 or generation in entries or entry.name != retirement_name(generation)
+                    or entry.is_folder or not entry.file_id or entry.file_id in ids
+                    or entry.parent_id != self.layout.catalogs_id):
+                raise IntegrityError("remote retirement listing contains an ambiguous identity")
+            entries[generation] = entry
+            ids.add(entry.file_id)
+        return entries
+
+    def _load_retirement(self, entry: RemoteFileInfo, expected: ObjectRef) -> LoadedCatalog:
+        blob = self._read_catalog_bytes(self.storage, entry)
+        identity, catalog_blob = self.codec.decode_retirement(blob)
+        if (entry.name != retirement_name(int(expected.object_id.split(":")[1]))
+                or not _same_object_ref(identity, expected)
+                or len(catalog_blob) != expected.size):
+            raise IntegrityError("retirement proof does not match the linked predecessor")
+        original = replace(entry, file_id=identity.remote_file_id, name=identity.remote_name,
+                           size=identity.size, sha1=identity.sha1)
+        loaded = self._decode_catalog_entry(original, catalog_blob)
+        if not _same_object_ref(_catalog_ref(loaded), expected):
+            raise IntegrityError("retirement proof does not bind the predecessor bytes")
+        return loaded
+
+    def _authorize_retirement(self, ref: ObjectRef) -> None:
+        generation = int(ref.object_id.split(":")[1])
+        checkpoints = self._retirement_entries()
+        if (entry := checkpoints.get(generation)) is None:
+            original = self.storage.get_info(ref.remote_file_id)
+            blob = self._read_catalog_bytes(self.storage, original)
+            if not _same_object_ref(_catalog_ref(self._decode_catalog_entry(original, blob)), ref):
+                raise BlockedError("cannot authorize retirement of a different catalog")
+            encoded = self.codec.encode_retirement(ref, blob)
+            name = retirement_name(generation)
+            digest = hashlib.sha1(encoded, usedforsecurity=False).hexdigest().upper()
+            self.storage.upload_bytes(self.layout.catalogs_id, name, encoded, expected_sha1=digest)
+            entry = self._retirement_entries().get(generation)
+            if entry is None:
+                raise BlockedError("catalog retirement proof is not durably visible")
+        self._load_retirement(entry, ref)
+
+    def _linked_history(
+        self, head: LoadedCatalog, catalogs: Sequence[RemoteFileInfo],
+        checkpoints: dict[int, RemoteFileInfo],
+    ) -> tuple[list[LoadedCatalog], dict[int, ObjectRef], bool]:
+        """Return the authenticated chain and explicit predecessor identities."""
+        if any(generation >= head.generation for generation in checkpoints):
+            raise BlockedError("a visible retirement proof requires a newer catalog head")
+        by_name = {entry.name: entry for entry in catalogs}
+        history = [head]
+        links: dict[int, ObjectRef] = {}
+        while history[-1].generation > 1:
+            child = history[-1]
+            generation = child.generation - 1
+            ref = child.catalog.prev_catalog
+            assert ref is not None  # Catalog validation requires this.
+            name = catalog_name(generation)
+            if (ref.object_id != f"{CATALOG_OBJECT_PREFIX}{generation}"
+                    or ref.remote_name != name or ref.remote_parent_id != self.layout.catalogs_id):
+                raise IntegrityError("catalog predecessor has an invalid repository identity")
+            links[generation] = ref
+            entry = by_name.get(name)
+            proof = checkpoints.get(generation)
+            if entry is None and proof is None:
+                return history, links, False
+            if proof is not None:
+                checkpoint = self._load_retirement(proof, ref)
+            if entry is not None:
+                ancestor = self._load_catalog_entry(entry)
+                if not _same_object_ref(_catalog_ref(ancestor), ref):
+                    raise BlockedError("visible catalog predecessor does not match authenticated history")
+            else:
+                ancestor = checkpoint
+            history.append(ancestor)
+        return history, links, True
+
+    def _get_observed_head(self, *, conn=None) -> tuple[int, str, str] | None:
+        missing = object()
+        # Distinguish a corrupt JSON row from a never-initialized anchor.
+        value = self.ledger.get_config(CATALOG_HEAD_CONFIG, missing, conn=conn, strict=True)
+        if value is missing:
+            return None
+        if (
+            not isinstance(value, list) or len(value) != 3
+            or not isinstance(value[0], int) or value[0] < 1
+            or not isinstance(value[1], str) or not value[1]
+            or not isinstance(value[2], str) or len(value[2]) != 64
+        ):
+            raise BlockedError("trusted catalog head anchor is malformed")
+        return value[0], value[1], value[2]
+
+    def _remember_observed_head(
+        self, loaded: LoadedCatalog, observed: tuple[int, str, str] | None,
+    ) -> None:
+        new = (loaded.generation, loaded.catalog.commit_id, loaded.digest)
+        # An unchanged read need not take the SQLite writer lock.
+        if new == observed:
+            if self._get_observed_head() != observed:
+                raise BlockedError("trusted catalog head changed during authentication; retry")
+            return
+        with self.ledger.db.transaction() as conn:
+            actual = self._get_observed_head(conn=conn)
+            if actual != observed and actual != new:
+                raise BlockedError("trusted catalog head changed during authentication; retry")
+            if actual != new:
+                self.ledger.set_config(CATALOG_HEAD_CONFIG, new, conn=conn)
+
+    @staticmethod
+    def _read_catalog_bytes(storage: ObjectStorage, selected: RemoteFileInfo) -> bytes:
+        info = storage.get_info(selected.file_id)
+        if (not selected.sha1 or selected.size <= 0 or info.file_id != selected.file_id
+                or info.name != selected.name or info.parent_id != selected.parent_id
+                or info.is_folder or not info.matches(size=selected.size, sha1=selected.sha1)):
+            raise IntegrityError("catalog identity does not match by ID and listing")
+        blob = storage.download_bytes(
             selected.file_id,
             expected_size=selected.size or None,
             expected_sha1=selected.sha1 or None,
@@ -267,8 +491,18 @@ class RemoteSnapshotService:
         digest = hashlib.sha1(blob, usedforsecurity=False).hexdigest().upper()
         if selected.sha1 and digest != selected.sha1.upper():
             raise IntegrityError("catalog object SHA1 does not match the listing")
+        if selected.size and len(blob) != selected.size:
+            raise IntegrityError("catalog object size does not match the listing")
+        return blob
+
+    def _load_catalog_entry(self, selected: RemoteFileInfo) -> LoadedCatalog:
+        return self._decode_catalog_entry(selected, self._read_catalog_bytes(self.storage, selected))
+
+    def _decode_catalog_entry(self, selected: RemoteFileInfo, blob: bytes) -> LoadedCatalog:
+        digest = hashlib.sha1(blob, usedforsecurity=False).hexdigest().upper()
+        strong_digest = hashlib.sha256(blob).hexdigest()
         catalog = self.codec.decode(blob)
-        if catalog.repo_id != self.repo_id:
+        if catalog.repo_id != self.repo_id or catalog.layout_ids != self.layout.identity():
             raise IntegrityError("catalog belongs to a different repository")
         expected_generation = parse_catalog_generation(selected.name)
         if expected_generation is not None and catalog.generation != expected_generation:
@@ -276,10 +510,10 @@ class RemoteSnapshotService:
                 "catalog generation does not match the remote object name"
             )
         known = self.ledger.commit_by_generation(catalog.generation)
-        if (
-            known is not None
-            and known.catalog_sha1
-            and known.catalog_sha1.upper() != digest
+        if known is not None and (
+            known.commit_id != catalog.commit_id
+            or (known.catalog_sha1 and known.catalog_sha1.upper() != digest)
+            or (known.catalog_digest and known.catalog_digest.lower() != strong_digest)
         ):
             raise BlockedError(
                 f"catalog generation {catalog.generation} was replaced or "
@@ -290,7 +524,50 @@ class RemoteSnapshotService:
             info=selected,
             sha1=digest,
             size=len(blob),
+            digest=strong_digest,
         )
+
+    def _require_mutation_head(self, loaded: LoadedCatalog | None) -> None:
+        generation = loaded.generation if loaded else 0
+        latest = self.ledger.latest_commit()
+        if latest and (
+            latest.generation > generation
+            or latest.publish_state != PublishState.PUBLISHED
+            or latest.index_switch_state != SwitchState.SWITCHED
+        ):
+            raise BlockedError("unreconciled catalog commit; refusing remote mutation")
+        meta = self.index.meta()
+        if meta.generation != generation or meta.commit_id != (loaded.catalog.commit_id if loaded else None):
+            raise BlockedError("local index does not match the authenticated catalog head")
+
+    def _verify_index_snapshots(
+        self, index: IndexStore, loaded: LoadedCatalog, *, expected_extra: tuple[str, ...] = ()
+    ) -> None:
+        local = index.list_snapshots()
+        if tuple(item.snapshot_id for item in local) != loaded.catalog.snapshot_ids + expected_extra:
+            raise BlockedError("local recovery points do not match the authenticated catalog")
+        for record, item in zip(local, loaded.catalog.snapshots):
+            if (
+                record.commit_order != item.commit_order
+                or record.snapshot_type != item.snapshot_type
+                or record.parent_snapshot_id != item.parent_snapshot_id
+                or record.source_snapshot_guid != item.source_snapshot_guid
+                or record.source_created_at_ns != item.source_created_at_ns
+                or not _same_object_ref(self._manifest_ref(index, record), item.manifest)
+            ):
+                raise BlockedError("local snapshot or manifest does not match the authenticated catalog")
+
+    def preflight_publish(self) -> LoadedCatalog | None:
+        """Fail before uploading metadata/data if the remote/local head is unknown."""
+        self._require_key()
+        self.layout.verify(self.storage)
+        loaded = self.load_catalog()
+        self._require_mutation_head(loaded)
+        if loaded:
+            ok, reason = self.verify_catalog_copy(loaded)
+            if not ok:
+                raise BlockedError(f"current SQLite backup is not verified: {reason}")
+        return loaded
 
     def status(self) -> RemoteStatus | None:
         loaded = self.load_catalog()
@@ -409,16 +686,7 @@ class RemoteSnapshotService:
                     f"snapshot {snapshot.snapshot_id} references an unknown manifest "
                     f"object {snapshot.manifest_root_object_id}"
                 )
-            return ObjectRef(
-                object_id=record.object_id,
-                remote_file_id=record.remote_file_id or "",
-                remote_parent_id=record.remote_parent_id or "",
-                remote_name=record.remote_name or "",
-                size=record.ciphertext_size,
-                sha1=record.ciphertext_sha1,
-                pick_code=record.pick_code or "",
-                kind="MANIFEST",
-            )
+            return _index_object_ref(record)
         raise IntegrityError(
             f"snapshot {snapshot.snapshot_id} has no manifest; build it first"
         )
@@ -430,6 +698,7 @@ class RemoteSnapshotService:
         *,
         force: bool = False,
     ) -> ObjectRef:
+        self._require_key()
         snapshot = index.get_snapshot(snapshot_id)
         if snapshot is None:
             raise NotFoundError(f"snapshot not found: {snapshot_id}")
@@ -440,7 +709,7 @@ class RemoteSnapshotService:
         try:
             self._write_manifest(index, snapshot, temp_path)
             folder_id = self.layout.manifest_folder(self.storage, manifest_id)
-            uploaded, size, sha1 = self._upload_local_file(
+            uploaded, size, sha1, sha256 = self._upload_local_file(
                 folder_id,
                 manifest_name(manifest_id),
                 temp_path,
@@ -457,6 +726,7 @@ class RemoteSnapshotService:
                         remote=uploaded,
                         size=size,
                         sha1=sha1,
+                        sha256=sha256,
                     )
                 ]
             )
@@ -475,6 +745,7 @@ class RemoteSnapshotService:
                 sha1=sha1,
                 pick_code=uploaded.pick_code,
                 kind="MANIFEST",
+                sha256=sha256,
             )
         finally:
             with contextlib.suppress(FileNotFoundError):
@@ -499,6 +770,18 @@ class RemoteSnapshotService:
             manifest=ref,
         )
 
+    @staticmethod
+    def _retired_objects(
+        index: IndexStore, old_reachable: set[str], retained: Sequence[str],
+    ) -> tuple[ObjectRef, ...]:
+        retired = []
+        for object_id in sorted(old_reachable - set(index.object_ids_for_snapshots(retained))):
+            obj = index.get_object(object_id)
+            if obj is None:
+                raise IntegrityError("previously reachable object is missing from the candidate index")
+            retired.append(_index_object_ref(obj))
+        return tuple(retired)
+
     def _upload_sqlite_backup(
         self,
         index: IndexStore,
@@ -509,7 +792,7 @@ class RemoteSnapshotService:
         temp_path = self.work_dir / f"index-{generation}-{backup_id}.db"
         try:
             index.db.backup_to(temp_path)
-            uploaded, size, sha1 = self._upload_local_file(
+            uploaded, size, sha1, sha256 = self._upload_local_file(
                 self.layout.database_backups_id,
                 database_backup_name(generation, backup_id),
                 temp_path,
@@ -527,6 +810,7 @@ class RemoteSnapshotService:
                     sha1=sha1,
                     pick_code=uploaded.pick_code,
                     kind="DATABASE_BACKUP",
+                    sha256=sha256,
                 ),
                 temp_path,
             )
@@ -542,50 +826,57 @@ class RemoteSnapshotService:
         path: Path,
         *,
         kind: str,
-    ) -> tuple[RemoteFileInfo, int, str]:
-        """Upload a local metadata file, encrypting it when a repo key is set."""
-        key = self.codec.key
-        if key is None:
-            size, sha1, prefix = file_identity(path)
-            uploaded = self.storage.upload_file(
-                parent_id,
-                name,
-                path,
-                sha1=sha1,
-                prefix_sha1=prefix,
-                content_type="application/octet-stream",
-            )
-            return uploaded, size, sha1
+    ) -> tuple[RemoteFileInfo, int, str, str]:
+        """Upload an encrypted local metadata file."""
+        key = self._require_key()
         source = EncryptedPayloadSource(
             _file_source(path),
             key,
             context=f"{self.repo_id}:{kind}".encode(),
         )
-        size, sha1, prefix = stream_identity(source)
+        size = 0
+        strong = hashlib.sha256()
+        digest = hashlib.sha1(usedforsecurity=False)
+        prefix_digest = hashlib.sha1(usedforsecurity=False)
+        for chunk in source.iter_range(0, source.size):
+            if size < 128 * 1024:
+                prefix_digest.update(chunk[:128 * 1024 - size])
+            strong.update(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+        sha1 = digest.hexdigest().upper()
         uploaded = self.storage.upload_source(
             parent_id,
             name,
             source,
             sha1=sha1,
-            prefix_sha1=prefix,
+            prefix_sha1=prefix_digest.hexdigest().upper(),
             content_type="application/octet-stream",
         ).info
-        return uploaded, size, sha1
+        if uploaded.parent_id != parent_id or uploaded.name != name or uploaded.is_folder:
+            raise IntegrityError("uploaded metadata location does not match the target")
+        return uploaded, size, sha1, strong.hexdigest()
 
     def _publish_catalog(
         self,
         index: IndexStore,
         *,
         catalog: Catalog,
+        previous: LoadedCatalog | None,
         task_id: str | None,
         switch_callback: Callable[[], None] | None = None,
     ) -> LoadedCatalog:
+        self._require_key()
+        catalogs = self.list_remote_catalogs()
+        # Recheck immediately before committing: candidate index metadata now
+        # identifies the *new* catalog, so use the authenticated preflight head.
+        observed = self._load_catalog_entry(catalogs[-1]) if catalogs else None
+        if (observed is None) != (previous is None) or (
+            observed is not None and previous is not None
+            and (observed.info.file_id != previous.info.file_id or observed.digest != previous.digest)
+        ):
+            raise BlockedError("remote catalog head changed during publication")
         name = catalog_name(catalog.generation)
-        existing = [
-            entry
-            for entry in self.storage.list_folder(self.layout.catalogs_id)
-            if entry.name == name
-        ]
         self._fault("before_catalog_publish")
         encoded = self.codec.encode(catalog)
         sha1 = hashlib.sha1(encoded, usedforsecurity=False).hexdigest().upper()
@@ -611,51 +902,25 @@ class RemoteSnapshotService:
                 "different digest"
             )
         self._fault("after_commit_intent")
-        if existing:
-            blob = self.storage.download_bytes(
-                existing[0].file_id,
-                expected_size=existing[0].size or None,
-                expected_sha1=existing[0].sha1 or None,
+        try:
+            info = self.storage.upload_bytes(
+                self.layout.catalogs_id,
+                name,
+                encoded,
+                expected_sha1=sha1,
             )
-            remote_sha1 = hashlib.sha1(blob, usedforsecurity=False).hexdigest().upper()
-            if remote_sha1 != sha1:
-                raise BlockedError(
-                    f"catalog generation {catalog.generation} exists remotely with "
-                    "different content"
-                )
-            info = existing[0]
-        else:
-            try:
-                info = self.storage.upload_bytes(
-                    self.layout.catalogs_id,
-                    name,
-                    encoded,
-                    expected_sha1=sha1,
-                )
-            except Exception as exc:  # noqa: BLE001 - reconcile unknown writes
-                reconciled = self._reconcile_catalog_upload(
-                    name=name, expected_sha1=sha1
-                )
-                if reconciled is None:
-                    self.ledger.update_commit(
-                        commit_id, publish_state=PublishState.UNCERTAIN
-                    )
-                    raise RemoteWriteUncertainError(
-                        "catalog upload outcome is unknown"
-                    ) from exc
-                info = reconciled
+        except Exception as exc:  # noqa: BLE001 - reconcile unknown writes
+            reconciled = self._reconcile_catalog_upload(name=name, expected_sha1=sha1)
+            if reconciled is None:
+                self.ledger.update_commit(commit_id, publish_state=PublishState.UNCERTAIN)
+                raise RemoteWriteUncertainError("catalog upload outcome is unknown") from exc
+            info = reconciled
         # Authenticate the published bytes again before declaring success.
-        downloaded = self.storage.download_bytes(
-            info.file_id,
-            expected_size=len(encoded),
-            expected_sha1=sha1,
-        )
-        decoded = self.codec.decode(downloaded)
-        if (
-            decoded.repo_id != self.repo_id
-            or decoded.generation != catalog.generation
-            or decoded.commit_id != catalog.commit_id
-        ):
+        entries = self.list_remote_catalogs()
+        if not entries or entries[-1].file_id != info.file_id or entries[-1].name != name:
+            raise BlockedError("published catalog head could not be confirmed")
+        loaded = self._load_catalog_entry(entries[-1])
+        if loaded.digest != digest:
             raise IntegrityError("published catalog failed identity verification")
         self.ledger.update_commit(
             commit_id,
@@ -664,6 +929,8 @@ class RemoteSnapshotService:
             catalog_digest=digest,
             publish_state=PublishState.PUBLISHED,
         )
+        self._remember_observed_head(loaded, self._get_observed_head())
+        self.layout.save(self.ledger)
         self._fault("after_catalog_published")
         index.update_meta(
             generation=catalog.generation,
@@ -680,18 +947,13 @@ class RemoteSnapshotService:
             publish_state=PublishState.PUBLISHED,
             index_switch_state=SwitchState.SWITCHED,
         )
-        return LoadedCatalog(
-            catalog=catalog,
-            info=info,
-            sha1=sha1,
-            size=len(encoded),
-        )
+        return loaded
 
     def _reconcile_catalog_upload(
         self, *, name: str, expected_sha1: str
     ) -> RemoteFileInfo | None:
         for attempt in range(4):
-            for entry in self.storage.list_folder(self.layout.catalogs_id):
+            for entry in self.list_remote_catalogs():
                 if entry.name != name:
                     continue
                 try:
@@ -714,6 +976,7 @@ class RemoteSnapshotService:
         *,
         task_id: str | None = None,
         switch_callback: Callable[[], None] | None = None,
+        lock_held: bool = False,
     ) -> LoadedCatalog:
         """Publish the candidate index as a new catalog generation.
 
@@ -722,7 +985,10 @@ class RemoteSnapshotService:
         manifest, SQLite copy and catalog and then invokes ``switch_callback``
         (if provided) before updating the local metadata.
         """
-        with self._lock():
+        # BackupEngine may already hold this exact per-ledger lock from
+        # preflight through uploads to prevent GC from racing object reuse.
+        with contextlib.nullcontext() if lock_held else self._lock():
+            current = self.preflight_publish()
             snapshot = self.index.get_snapshot(snapshot_id)
             if snapshot is None:
                 raise NotFoundError(f"snapshot not found: {snapshot_id}")
@@ -732,7 +998,10 @@ class RemoteSnapshotService:
                 raise ValidationError(
                     "only the newest logical snapshot can be published"
                 )
-            current = self.load_catalog()
+            if current:
+                self._verify_index_snapshots(self.index, current, expected_extra=(snapshot_id,))
+            elif tuple(item.snapshot_id for item in self.index.list_snapshots()) != (snapshot_id,):
+                raise BlockedError("cannot bootstrap with unverified historical snapshots")
             generation = 1 if current is None else current.catalog.generation + 1
             commit_id = uuid.uuid4().hex
             baseline_guid = snapshot.source_snapshot_guid
@@ -765,12 +1034,14 @@ class RemoteSnapshotService:
                 baseline_snapshot_guid=baseline_guid,
                 snapshots=tuple(catalog_snapshots),
                 sqlite_backup=backup_ref,
+                layout_ids=self.layout.identity(),
                 prev_catalog=prev_ref,
             )
             try:
                 loaded = self._publish_catalog(
                     self.index,
                     catalog=catalog,
+                    previous=current,
                     task_id=task_id,
                     switch_callback=switch_callback,
                 )
@@ -778,6 +1049,9 @@ class RemoteSnapshotService:
                 with contextlib.suppress(FileNotFoundError):
                     backup_path.unlink()
             if current is not None:
+                # A durable authenticated retirement proof must exist before
+                # the superseded catalog or its dependents may ever be GC'd.
+                self._authorize_retirement(_catalog_ref(current))
                 self._enqueue_catalog_metadata(
                     current,
                     reason=f"superseded by catalog generation {generation}",
@@ -786,7 +1060,7 @@ class RemoteSnapshotService:
 
     # ------------------------------------------------------------- retention
     def set_max_remote_snapshots(
-        self, max_snapshots: int | None
+        self, max_snapshots: int | None, *, lock_held: bool = False
     ) -> CompactionResult | None:
         if max_snapshots is not None and int(max_snapshots) < 1:
             raise ValidationError("max_remote_snapshots must be a positive integer")
@@ -795,7 +1069,7 @@ class RemoteSnapshotService:
         )
         plan = self.plan_retention(max_snapshots)
         if plan.needs_compaction:
-            return self.compact(max_snapshots=max_snapshots)
+            return self.compact(max_snapshots=max_snapshots, lock_held=lock_held)
         return None
 
     def compact(
@@ -804,8 +1078,9 @@ class RemoteSnapshotService:
         max_snapshots: int | None = None,
         dry_run: bool = False,
         switch: bool = True,
+        lock_held: bool = False,
     ) -> CompactionResult:
-        with self._lock():
+        with contextlib.nullcontext() if lock_held else self._lock():
             plan = self.plan_retention(max_snapshots)
             if not plan.needs_compaction:
                 return CompactionResult(
@@ -823,11 +1098,12 @@ class RemoteSnapshotService:
                     retained_ids=plan.retained_ids,
                     evicted_ids=plan.evicted_ids,
                 )
-            current = self.load_catalog()
+            current = self.preflight_publish()
             if current is None:
                 raise IntegrityError("cannot compact without a current catalog")
             if current.catalog.generation != plan.input_generation:
                 raise ConflictError("catalog changed while planning compaction")
+            self._verify_index_snapshots(self.index, current)
             all_snapshot_ids = current.catalog.snapshot_ids
             old_reachable = set(self.index.object_ids_for_snapshots(all_snapshot_ids))
             candidate_path = self.work_dir / (
@@ -934,7 +1210,9 @@ class RemoteSnapshotService:
                     baseline_snapshot_guid=head.source_snapshot_guid,
                     snapshots=tuple(catalog_snapshots),
                     sqlite_backup=backup_ref,
+                    layout_ids=self.layout.identity(),
                     prev_catalog=_catalog_ref(current),
+                    retired_objects=self._retired_objects(candidate_index, old_reachable, plan.retained_ids),
                 )
 
                 def switch_callback() -> None:
@@ -950,6 +1228,7 @@ class RemoteSnapshotService:
                 loaded = self._publish_catalog(
                     candidate_index,
                     catalog=catalog,
+                    previous=current,
                     task_id=None,
                     switch_callback=switch_callback,
                 )
@@ -1000,14 +1279,14 @@ class RemoteSnapshotService:
         ref = loaded.catalog.sqlite_backup
         try:
             info = self.storage.get_info(ref.remote_file_id)
-        except NotFoundError:
+        except (NotFoundError, RemoteNotFoundError):
             return False, "SQLite copy is missing"
         except Exception as exc:  # noqa: BLE001 - transient does not invalidate
             return False, f"SQLite copy is unverifiable: {type(exc).__name__}"
-        if not info.matches(size=ref.size, sha1=ref.sha1):
+        if info.file_id != ref.remote_file_id or info.is_folder or not info.matches(size=ref.size, sha1=ref.sha1):
             return False, "SQLite copy size/SHA1 mismatch"
-        if info.name != ref.remote_name:
-            return False, "SQLite copy name mismatch"
+        if info.name != ref.remote_name or info.parent_id != self.layout.database_backups_id or info.parent_id != ref.remote_parent_id:
+            return False, "SQLite copy name/parent mismatch"
         if not deep:
             return True, "ok"
         temp = self.work_dir / f"verify-sqlite-{loaded.catalog.generation}-{uuid.uuid4().hex}.db"
@@ -1015,11 +1294,9 @@ class RemoteSnapshotService:
             self._download_sqlite_ref(ref, temp)
             probe = Database(temp, readonly=True)
             try:
-                problems = probe.integrity_check()
+                self._verify_catalog_index(probe, loaded)
             finally:
                 probe.close()
-            if problems != ["ok"]:
-                return False, "SQLite copy failed integrity_check"
             return True, "ok"
         except Exception as exc:  # noqa: BLE001
             return False, f"SQLite copy is unreadable: {type(exc).__name__}"
@@ -1069,9 +1346,10 @@ class RemoteSnapshotService:
         if not purge_ids:
             return {"performed": False, "purged": []}
         with self._lock():
-            current = self.load_catalog()
+            current = self.preflight_publish()
             if current is None:
                 raise IntegrityError("cannot purge history without a current catalog")
+            self._verify_index_snapshots(self.index, current)
             catalog_ids = list(current.catalog.snapshot_ids)
             if not purge_ids <= set(catalog_ids):
                 raise ValidationError("one or more snapshots are not in the current catalog")
@@ -1184,7 +1462,9 @@ class RemoteSnapshotService:
                     baseline_snapshot_guid=head.source_snapshot_guid,
                     snapshots=tuple(catalog_snapshots),
                     sqlite_backup=backup_ref,
+                    layout_ids=self.layout.identity(),
                     prev_catalog=_catalog_ref(current),
+                    retired_objects=self._retired_objects(candidate_index, old_reachable, retained),
                 )
 
                 def switch_callback() -> None:
@@ -1197,6 +1477,7 @@ class RemoteSnapshotService:
                 loaded = self._publish_catalog(
                     candidate_index,
                     catalog=catalog,
+                    previous=current,
                     task_id=None,
                     switch_callback=switch_callback,
                 )
@@ -1204,6 +1485,8 @@ class RemoteSnapshotService:
                 # Queue only the superseded catalog/DB and manifests that are
                 # not reused by the new catalog, plus objects no longer
                 # reachable from the retained snapshots.
+                self._remember_gc_backup(current)
+                self._authorize_retirement(_catalog_ref(current))
                 self.ledger.upsert_gc_candidate(
                     GcCandidate(
                         object_id=f"{CATALOG_OBJECT_PREFIX}{current.catalog.generation}",
@@ -1320,6 +1603,7 @@ class RemoteSnapshotService:
                 )
             )
             backup = loaded.catalog.sqlite_backup
+            self._remember_gc_backup(loaded)
             self.ledger.upsert_gc_candidate(
                 GcCandidate(
                     object_id=f"{DB_BACKUP_OBJECT_PREFIX}{generation}:{backup.object_id}",
@@ -1387,6 +1671,7 @@ class RemoteSnapshotService:
         now_ns: int | None = None,
     ) -> int:
         """Queue the catalog, its SQLite copy and its manifests for GC."""
+        self._remember_gc_backup(loaded)
         now = int(now_ns if now_ns is not None else self._now_ns())
         enqueued = 0
         self.ledger.upsert_gc_candidate(
@@ -1439,38 +1724,82 @@ class RemoteSnapshotService:
     ) -> GcReport:
         with self._lock():
             now = int(now_ns if now_ns is not None else self._now_ns())
-            current = self.load_catalog()
-            current_generation = current.catalog.generation if current else 0
-            if current is not None and not dry_run:
-                self._discover_superseded_catalogs(current, now)
-            referenced: set[str] = set()
-            if current is not None:
-                referenced.update(current.catalog.snapshot_ids)
-                referenced.update(
-                    snapshot.manifest.object_id
-                    for snapshot in current.catalog.snapshots
+            self._require_key()
+            self.layout.verify(self.storage)
+            listing = self.list_remote_catalogs()
+            current = self._load_catalog_head(listing)
+            self._require_mutation_head(current)
+            if current is None:
+                if self.ledger.list_gc_candidates():
+                    raise BlockedError("cannot establish GC reachability without an authenticated catalog")
+                return GcReport(examined=0, deleted=0, waiting=0, blocked=0, skipped=0)
+            self._verify_index_snapshots(self.index, current)
+            current_generation = current.generation
+            referenced, protected_ids = self._gc_reachable(current)
+            checkpoints = self._retirement_entries()
+            history, links, chain_complete = self._linked_history(current, listing, checkpoints)
+            old_listed = {parse_catalog_generation(entry.name) for entry in listing[:-1]}
+            if not chain_complete:
+                # A missing predecessor without a checkpoint is not retirement evidence.
+                # Preserve all older versions and dependents while visibility is unknown.
+                for generation, ref in links.items():
+                    if generation not in old_listed and generation not in checkpoints:
+                        try:
+                            info = self.storage.get_info(ref.remote_file_id)
+                        except (NotFoundError, RemoteNotFoundError):
+                            continue
+                        if info.parent_id != ref.remote_parent_id:
+                            return GcReport(0, 0, 0, 1, 0, ("catalog moved outside its repository parent",))
+                return GcReport(0, 0, 1, 0, 0)
+            authorized: dict[str, ObjectRef] = {}
+            timestamps: dict[str, int] = {}
+            for child, ancestor in zip(history, history[1:]):
+                ref = links[ancestor.generation]
+                backup = ancestor.catalog.sqlite_backup
+                values = (
+                    (ref.object_id, ref),
+                    (f"{DB_BACKUP_OBJECT_PREFIX}{ancestor.generation}:{backup.object_id}", backup),
+                    *((item.manifest.object_id, item.manifest) for item in ancestor.catalog.snapshots),
                 )
-                referenced.add(current.catalog.sqlite_backup.object_id)
-                referenced.update(
-                    self.index.object_ids_for_snapshots(current.catalog.snapshot_ids)
-                )
+                for key, identity in values:
+                    if key in authorized and not _same_object_ref(authorized[key], identity):
+                        raise BlockedError("historical catalog contains conflicting GC identities")
+                    authorized[key], timestamps[key] = identity, child.catalog.created_at_ns
+            for commit in history:
+                for ref in commit.catalog.retired_objects:
+                    if ref.object_id in authorized and not _same_object_ref(authorized[ref.object_id], ref):
+                        raise BlockedError("retirement contains conflicting GC identities")
+                    authorized[ref.object_id], timestamps[ref.object_id] = ref, commit.catalog.created_at_ns
+            candidate_map = {item.object_id: item for item in self.ledger.list_gc_candidates()}
+            for key, ref in authorized.items():
+                if key not in candidate_map:
+                    candidate = GcCandidate(
+                        object_id=key, remote_file_id=ref.remote_file_id,
+                        remote_parent_id=ref.remote_parent_id,
+                        reason="authenticated remote retirement history",
+                        state=GcState.WAITING_WINDOW, discovered_at_ns=now,
+                    )
+                    candidate_map[key] = candidate
+                    if not dry_run:
+                        self.ledger.upsert_gc_candidate(candidate)
             pinned_generations = self._pinned_generations()
             active_pins = bool(self.ledger.active_pins())
-            pending_old_catalogs = any(
-                item.object_id.startswith(CATALOG_OBJECT_PREFIX)
-                and item.state != GcState.DELETED
-                for item in self.ledger.list_gc_candidates()
-            )
             deleted = waiting = blocked = skipped = examined = 0
             errors: list[str] = []
             candidates = sorted(
-                self.ledger.list_gc_candidates(),
+                candidate_map.values(),
                 key=lambda item: (
                     0 if self._is_catalog_candidate(item.object_id) else 1,
                     int(item.discovered_at_ns),
                     item.object_id,
                 ),
             )
+            retired_generations = {
+                generation for generation, ref in links.items()
+                if generation in checkpoints and generation not in old_listed
+                and self.verifier.confirm(self.storage, parent_id=ref.remote_parent_id,
+                                          file_id=ref.remote_file_id) == DeletionVerdict.ABSENT
+            }
             for candidate in candidates:
                 examined += 1
                 if candidate.state in {GcState.DELETED, GcState.BLOCKED}:
@@ -1485,15 +1814,33 @@ class RemoteSnapshotService:
                     )
                     skipped += 1
                     continue
+                if candidate.remote_file_id in protected_ids or candidate.object_id in referenced:
+                    skipped += 1
+                    continue
+                identity = authorized.get(candidate.object_id)
+                if identity is None:
+                    skipped += 1
+                    continue
+                if (candidate.remote_file_id, candidate.remote_parent_id) != (
+                    identity.remote_file_id, identity.remote_parent_id,
+                ):
+                    errors.append(f"{candidate.object_id}: candidate conflicts with authenticated retirement")
+                    blocked += 1
+                    break
+                discovered_at = max(int(candidate.discovered_at_ns), timestamps[candidate.object_id])
                 if self._is_catalog_candidate(candidate.object_id):
                     generation = self._catalog_generation(candidate.object_id)
-                    if generation is not None and generation >= current_generation:
+                    if generation is None or generation < 1:
+                        errors.append(f"{candidate.object_id}: invalid catalog GC generation")
+                        blocked += 1
+                        break
+                    if generation >= current_generation:
                         skipped += 1
                         continue
                     if generation is not None and generation in pinned_generations:
                         skipped += 1
                         continue
-                    ready = now - int(candidate.discovered_at_ns) >= (
+                    ready = now - discovered_at >= (
                         self.retention.rollback_window_seconds * 1_000_000_000
                     )
                 else:
@@ -1501,25 +1848,18 @@ class RemoteSnapshotService:
                     # collectible after every older catalog is confirmed gone
                     # and no restore pin is active; either can still reference
                     # them even when the current index does not.
-                    if pending_old_catalogs or active_pins:
+                    # Every previously possible generation must have positive
+                    # retirement evidence. A fresh ledger and a partial listing
+                    # cannot establish that older recovery points are gone.
+                    if len(retired_generations) != current_generation - 1 or active_pins:
                         waiting += 1
                         continue
-                    if candidate.object_id in referenced:
-                        skipped += 1
-                        continue
-                    if (
-                        current is not None
-                        and candidate.remote_file_id
-                        == current.catalog.sqlite_backup.remote_file_id
-                    ):
-                        skipped += 1
-                        continue
-                    ready = now - int(candidate.discovered_at_ns) >= max(
+                    ready = now - discovered_at >= max(
                         self.retention.rollback_window_seconds,
                         self.retention.gc_isolation_seconds,
                     ) * 1_000_000_000
                 if not ready:
-                    if candidate.state != GcState.WAITING_WINDOW:
+                    if not dry_run and candidate.state != GcState.WAITING_WINDOW:
                         self._update_gc(candidate, state=GcState.WAITING_WINDOW)
                     waiting += 1
                     continue
@@ -1530,7 +1870,10 @@ class RemoteSnapshotService:
                     waiting += 1
                     continue
                 try:
-                    result = self._process_gc_candidate(candidate, now=now)
+                    if self._is_catalog_candidate(candidate.object_id):
+                        if checkpoints.get(generation) is None:
+                            self._authorize_retirement(identity)
+                    result = self._process_gc_candidate(candidate, identity, now=now)
                 except Exception as exc:  # noqa: BLE001 - persist and pause
                     self._update_gc(
                         candidate,
@@ -1543,11 +1886,7 @@ class RemoteSnapshotService:
                 if result == GcState.DELETED:
                     deleted += 1
                     if self._is_catalog_candidate(candidate.object_id):
-                        pending_old_catalogs = any(
-                            item.object_id.startswith(CATALOG_OBJECT_PREFIX)
-                            and item.state != GcState.DELETED
-                            for item in self.ledger.list_gc_candidates()
-                        )
+                        retired_generations.add(generation)
                 elif result == GcState.BLOCKED:
                     blocked += 1
                     break
@@ -1563,45 +1902,106 @@ class RemoteSnapshotService:
             )
 
     def _discover_superseded_catalogs(
-        self, current: LoadedCatalog, now: int
+        self, entries: Sequence[RemoteFileInfo], now: int
     ) -> None:
         """Queue old catalogs that were created by an earlier process/version."""
         pinned = self._pinned_generations()
-        tracked = {
-            candidate.remote_file_id
-            for candidate in self.ledger.list_gc_candidates()
-            if candidate.remote_file_id
-        }
-        for entry in self.list_remote_catalogs():
+        for entry in entries:
             generation = parse_catalog_generation(entry.name)
-            if generation is None or generation >= current.catalog.generation:
-                continue
-            if generation in pinned or entry.file_id in tracked:
+            if generation in pinned:
                 continue
             try:
-                loaded = self.load_catalog(generation)
+                loaded = self._load_catalog_entry(entry)
             except Exception as exc:  # noqa: BLE001 - do not delete unreadable catalogs
                 logger.warning(
                     "not scheduling unreadable old catalog %s: %s", generation, exc
                 )
                 continue
-            if loaded is None:
-                continue
-            self._enqueue_catalog_metadata(
-                loaded,
-                reason=f"older catalog generation {generation}",
-                now_ns=now,
-            )
+            key = f"{CATALOG_OBJECT_PREFIX}{generation}"
+            if self.ledger.get_gc_candidate(key) is None:
+                self._enqueue_catalog_metadata(
+                    loaded, reason=f"older catalog generation {generation}", now_ns=now,
+                )
+            else:
+                self._remember_gc_backup(loaded)
 
-    def _process_gc_candidate(self, candidate: GcCandidate, *, now: int) -> str:
+    def _gc_reachable(self, current: LoadedCatalog) -> tuple[set[str], set[str]]:
+        """Use the authenticated committed index, not just a mutable local view."""
+        path = self.work_dir / f"gc-index-{uuid.uuid4().hex}.db"
+        try:
+            self._download_sqlite_ref(current.catalog.sqlite_backup, path)
+            with Database(path, readonly=True) as db:
+                index = self._verify_catalog_index(db, current)
+                referenced = index.all_referenced_object_ids()
+                protected = {current.info.file_id, current.catalog.sqlite_backup.remote_file_id}
+                protected.update(item.manifest.remote_file_id for item in current.catalog.snapshots)
+                for object_id in referenced:
+                    obj = index.get_object(object_id)
+                    if obj is None or not obj.remote_file_id:
+                        raise BlockedError("cannot verify the remote identity of a reachable object")
+                    protected.add(obj.remote_file_id)
+                return referenced, protected
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
+    def _remember_gc_backup(self, loaded: LoadedCatalog) -> None:
+        ref = loaded.catalog.sqlite_backup
+        key = f"{DB_BACKUP_OBJECT_PREFIX}{loaded.generation}:{ref.object_id}"
+        self.ledger.set_config(f"gc_backup_ref:{key}", ref.to_dict())
+
+    def _check_delete_target(self, candidate: GcCandidate, identity: ObjectRef) -> str:
+        """Verify a specific file and its repository parent before requesting deletion."""
+        file_id, parent_id = candidate.remote_file_id, candidate.remote_parent_id
+        assert file_id and parent_id
+        if self._is_catalog_candidate(candidate.object_id):
+            generation = self._catalog_generation(candidate.object_id)
+            assert generation is not None
+            expected_parent, expected_name = self.layout.catalogs_id, catalog_name(generation)
+        elif candidate.object_id.startswith(DB_BACKUP_OBJECT_PREFIX):
+            _, generation_raw, object_id = candidate.object_id.split(":", 2)
+            expected_parent = self.layout.database_backups_id
+            expected_name = database_backup_name(int(generation_raw), object_id)
+        else:
+            parent = self.storage.get_info(parent_id)
+            root = self.layout.objects_id if identity.kind == "DATA" else self.layout.manifests_id
+            if (
+                not parent.is_folder or parent.file_id != parent_id or parent.parent_id != root
+                or parent.name != object_shard(identity.object_id)
+            ):
+                raise BlockedError("GC object parent is outside the repository shard")
+            expected_parent, expected_name = parent_id, object_name(identity.object_id)
+        if parent_id != expected_parent or (
+            file_id != identity.remote_file_id or parent_id != identity.remote_parent_id
+            or expected_name != identity.remote_name
+        ):
+            raise BlockedError("GC candidate does not match its repository identity")
+        matches = [entry for entry in self.storage.list_folder(parent_id) if entry.name == expected_name or entry.file_id == file_id]
+        if len(matches) > 1 or (matches and matches[0].file_id != file_id):
+            raise BlockedError("GC target has an ambiguous or replaced identity")
+        verdict = self.verifier.confirm(self.storage, parent_id=parent_id, file_id=file_id)
+        if matches and verdict == DeletionVerdict.ABSENT:
+            return DeletionVerdict.UNKNOWN
+        if verdict != DeletionVerdict.EXISTS:
+            return verdict
+        info = self.storage.get_info(file_id)
+        if info.file_id != file_id or info.parent_id != parent_id or info.name != expected_name or info.is_folder:
+            raise BlockedError("GC candidate is not the expected file in its repository parent")
+        if not matches or (
+            matches[0].parent_id != parent_id or matches[0].is_folder
+            or matches[0].name != expected_name
+            or not matches[0].matches(size=info.size, sha1=info.sha1)
+        ):
+            raise BlockedError("GC target cannot be independently verified in its parent listing")
+        if not info.matches(size=identity.size, sha1=identity.sha1):
+            raise BlockedError("GC target no longer matches its recorded size/SHA1")
+        return verdict
+
+    def _process_gc_candidate(self, candidate: GcCandidate, identity: ObjectRef, *, now: int) -> str:
         assert candidate.remote_file_id and candidate.remote_parent_id
         if candidate.state in {GcState.CANDIDATE, GcState.WAITING_WINDOW, GcState.CHECKING}:
             # A never-requested object that is already gone is simply complete.
-            verdict = self.verifier.confirm(
-                self.storage,
-                parent_id=candidate.remote_parent_id,
-                file_id=candidate.remote_file_id,
-            )
+            verdict = self._check_delete_target(candidate, identity)
             if verdict == DeletionVerdict.ABSENT:
                 self._update_gc(
                     candidate,
@@ -1641,11 +2041,7 @@ class RemoteSnapshotService:
             GcState.RETIRING,
             GcState.DELETING,
         }:
-            verdict = self.verifier.confirm(
-                self.storage,
-                parent_id=candidate.remote_parent_id,
-                file_id=candidate.remote_file_id,
-            )
+            verdict = self._check_delete_target(candidate, identity)
             if verdict == DeletionVerdict.ABSENT:
                 self._update_gc(
                     candidate, state=GcState.DELETED, confirmed_at_ns=now
@@ -1742,52 +2138,87 @@ class RemoteSnapshotService:
 
     # ------------------------------------------------------- index recovery
     def _download_sqlite_ref(self, ref: ObjectRef, target: str | Path) -> Path:
+        self._verify_remote_ref(ref)
+        return self._download_metadata_ref(ref, target)
+
+    def _verify_remote_ref(
+        self, ref: ObjectRef, *, folders: dict[str, tuple[str, dict[str, list[RemoteFileInfo]]]] | None = None,
+    ) -> None:
+        ref.validate()
+        if ref.kind == "DATABASE_BACKUP":
+            if ref.remote_parent_id != self.layout.database_backups_id:
+                raise IntegrityError("SQLite copy is outside the authenticated backup folder")
+            folder_key = ref.kind
+        elif ref.kind in {"DATA", "MANIFEST"}:
+            root = self.layout.objects_id if ref.kind == "DATA" else self.layout.manifests_id
+            if ref.remote_name != object_name(ref.object_id):
+                raise IntegrityError("referenced object name does not match its ID")
+            expected_shard = object_shard(ref.object_id)
+            folder_key = f"{root}:{expected_shard}"
+            if folders is None or ref.remote_parent_id not in folders:
+                parent = self.storage.get_info(ref.remote_parent_id)
+                if (not parent.is_folder or parent.file_id != ref.remote_parent_id
+                        or parent.parent_id != root or parent.name != expected_shard):
+                    raise IntegrityError("referenced object is outside its repository shard")
+        else:
+            raise IntegrityError("unknown referenced object kind")
+        info = self.storage.get_info(ref.remote_file_id)
+        if (info.file_id != ref.remote_file_id or info.is_folder or info.name != ref.remote_name
+                or info.parent_id != ref.remote_parent_id or not info.matches(size=ref.size, sha1=ref.sha1)):
+            raise IntegrityError("referenced remote file does not match its authenticated identity")
+        if folders is not None and ref.remote_parent_id in folders:
+            cached_key, by_identity = folders[ref.remote_parent_id]
+            if cached_key != folder_key:
+                raise IntegrityError("referenced remote shard identity is ambiguous")
+        else:
+            by_identity = {}
+            for entry in self.storage.list_folder(ref.remote_parent_id):
+                by_identity.setdefault(f"id:{entry.file_id}", []).append(entry)
+                by_identity.setdefault(f"name:{entry.name}", []).append(entry)
+            if folders is not None:
+                folders[ref.remote_parent_id] = (folder_key, by_identity)
+        by_id = by_identity.get(f"id:{ref.remote_file_id}", [])
+        by_name = by_identity.get(f"name:{ref.remote_name}", [])
+        if (len(by_id) != 1 or len(by_name) != 1 or by_id != by_name
+                or by_id[0].is_folder or by_id[0].parent_id != ref.remote_parent_id
+                or not by_id[0].matches(size=ref.size, sha1=ref.sha1)):
+            raise IntegrityError("referenced remote file is missing or ambiguous in its parent listing")
+
+    def _download_metadata_ref(self, ref: ObjectRef, target: str | Path) -> Path:
+        key = self._require_key()
         destination = Path(target)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        key = self.codec.key
-        if key is None:
-            blob = self.storage.download_bytes(
-                ref.remote_file_id,
-                expected_size=ref.size,
-                expected_sha1=ref.sha1,
-            )
-            with destination.open("wb") as handle:
-                handle.write(blob)
-                handle.flush()
-                os.fsync(handle.fileno())
-        else:
-            encrypted_path = destination.with_name(destination.name + ".enc")
-            try:
-                downloader = getattr(self.storage, "download_file", None)
-                if callable(downloader):
-                    downloader(
-                        ref.remote_file_id,
-                        encrypted_path,
-                        expected_size=ref.size,
-                        expected_sha1=ref.sha1,
-                        overwrite=True,
-                    )
-                else:
-                    blob = self.storage.download_bytes(
-                        ref.remote_file_id,
-                        expected_size=ref.size,
-                        expected_sha1=ref.sha1,
-                    )
-                    encrypted_path.write_bytes(blob)
-                decrypt_file(
+        encrypted_path = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.enc")
+        try:
+            downloader = getattr(self.storage, "download_file", None)
+            if callable(downloader):
+                downloader(
+                    ref.remote_file_id,
                     encrypted_path,
-                    destination,
-                    key,
-                    context=f"{self.repo_id}:DATABASE_BACKUP".encode(),
+                    expected_size=ref.size,
+                    expected_sha1=ref.sha1,
+                    overwrite=True,
                 )
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    encrypted_path.unlink()
-        digest = _sha1_file(destination) if key is None else ref.sha1.upper()
-        if digest != ref.sha1.upper():
+            else:
+                blob = self.storage.download_bytes(
+                    ref.remote_file_id,
+                    expected_size=ref.size,
+                    expected_sha1=ref.sha1,
+                )
+                encrypted_path.write_bytes(blob)
+            if (encrypted_path.stat().st_size != ref.size
+                    or _hash_file(encrypted_path, "sha1").upper() != ref.sha1.upper()
+                    or _hash_file(encrypted_path, "sha256") != ref.sha256):
+                raise IntegrityError("downloaded metadata copy failed strong identity verification")
+            decrypt_file(
+                encrypted_path,
+                destination,
+                key,
+                context=f"{self.repo_id}:{ref.kind}".encode(),
+            )
+        finally:
             with contextlib.suppress(FileNotFoundError):
-                destination.unlink()
-            raise IntegrityError("downloaded SQLite copy SHA1 mismatch")
+                encrypted_path.unlink()
         return destination
 
     def download_current_sqlite_copy(self, target: str | Path) -> Path:
@@ -1805,11 +2236,8 @@ class RemoteSnapshotService:
             self._download_sqlite_ref(loaded.catalog.sqlite_backup, candidate)
             probe = Database(candidate, readonly=True)
             try:
-                problems = probe.integrity_check()
-                if problems != ["ok"]:
-                    raise IntegrityError(
-                        "downloaded SQLite copy failed integrity_check"
-                    )
+                index = self._verify_catalog_index(probe, loaded)
+                self._verify_recovery_refs(index, loaded)
             finally:
                 probe.close()
             self.index.db.atomic_switch_to(
@@ -1822,14 +2250,94 @@ class RemoteSnapshotService:
             with contextlib.suppress(FileNotFoundError):
                 candidate.unlink()
 
-    def repair_index_from_catalog(self) -> Path:
-        """Atomically install the catalog's verified SQLite copy as the live index."""
-        loaded = self.load_catalog()
-        if loaded is None:
-            raise NotFoundError("no committed catalog is available")
-        return self._install_catalog_copy(loaded)
+    def _verify_catalog_index(self, db: Database, loaded: LoadedCatalog) -> IndexStore:
+        db.ensure_schema()
+        if db.integrity_check() != ["ok"]:
+            raise IntegrityError("downloaded SQLite copy failed integrity_check")
+        index = IndexStore(db, self.repo_id)
+        meta = index.meta()
+        if (meta.generation, meta.commit_id) != (loaded.generation, loaded.catalog.commit_id):
+            raise IntegrityError("SQLite copy belongs to a different catalog commit")
+        baseline = index.get_snapshot(meta.baseline_snapshot_id or "")
+        if ((meta.source_dataset_guid or "") != loaded.catalog.source_dataset_guid
+                or baseline is None or baseline.source_snapshot_guid != loaded.catalog.baseline_snapshot_guid):
+            raise IntegrityError("SQLite copy has a different dataset or baseline identity")
+        self._verify_index_snapshots(index, loaded)
+        return index
 
-    def recover_commits(self) -> dict[str, Any]:
+    def _verify_recovery_refs(self, index: IndexStore, loaded: LoadedCatalog) -> None:
+        folders = {}
+        for item in loaded.catalog.snapshots:
+            self._verify_remote_ref(item.manifest, folders=folders)
+            temp = self.work_dir / f"verify-manifest-{uuid.uuid4().hex}.jsonl.gz"
+            try:
+                self._download_metadata_ref(item.manifest, temp)
+                with ManifestReader(temp) as reader:
+                    header = reader.read_header()
+                    if (
+                        header.repo_id, header.snapshot_id, header.snapshot_type, header.parent_snapshot_id,
+                        header.source_snapshot_guid, header.source_created_at_ns,
+                    ) != (
+                        self.repo_id, item.snapshot_id, item.snapshot_type, item.parent_snapshot_id,
+                        item.source_snapshot_guid, item.source_created_at_ns,
+                    ):
+                        raise IntegrityError("manifest header does not match authenticated snapshot")
+                    for _ in reader:
+                        pass
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    temp.unlink()
+        for object_id in index.all_referenced_object_ids():
+            obj = index.get_object(object_id)
+            if obj is None:
+                raise IntegrityError("committed index references an unknown object")
+            if obj.object_kind == "DATA":
+                self._verify_remote_ref(_index_object_ref(obj), folders=folders)
+
+    def _record_recovered_catalog(self, loaded: LoadedCatalog, *, state: str) -> None:
+        known = self.ledger.commit_by_generation(loaded.generation)
+        fields = dict(
+            catalog_object_id=f"{CATALOG_OBJECT_PREFIX}{loaded.generation}",
+            catalog_sha1=loaded.sha1,
+            catalog_digest=loaded.digest,
+            sqlite_backup_object_id=loaded.catalog.sqlite_backup.object_id,
+            publish_state=PublishState.PUBLISHED,
+            index_switch_state=state,
+        )
+        if known is None:
+            self.ledger.record_commit(
+                commit_id=loaded.catalog.commit_id, task_id=None, generation=loaded.generation,
+                **fields,
+            )
+        else:
+            self.ledger.update_commit(known.commit_id, **fields)
+
+    def repair_index_from_catalog(self, *, lock_held: bool = False) -> Path:
+        """Atomically install the catalog's verified SQLite copy as the live index."""
+        with contextlib.nullcontext() if lock_held else self._lock():
+            loaded = self._select_recovery_head()
+            if loaded is None:
+                raise NotFoundError("no committed catalog is available")
+            self._record_recovered_catalog(loaded, state=SwitchState.PENDING)
+            path = self._install_catalog_copy(loaded)
+            self._record_recovered_catalog(loaded, state=SwitchState.SWITCHED)
+            self.layout.save(self.ledger)
+            return path
+
+    def _select_recovery_head(self) -> LoadedCatalog | None:
+        self._require_key()
+        self.layout.verify(self.storage)
+        observed = self._get_observed_head()
+        listing = self.list_remote_catalogs()
+        loaded = self._load_catalog_head(listing)
+        if loaded is not None:
+            _, _, complete = self._linked_history(loaded, listing, self._retirement_entries())
+            if not complete:
+                raise BlockedError("visible catalog history has an unproven gap")
+            self._remember_observed_head(loaded, observed)
+        return loaded
+
+    def recover_commits(self, *, lock_held: bool = False) -> dict[str, Any]:
         """Reconcile catalog commits left behind by a crash/restart.
 
         The ledger is the source of truth for intent.  A verified remote catalog
@@ -1839,72 +2347,47 @@ class RemoteSnapshotService:
         """
         recovered = switched = uncertain = 0
         problems: list[str] = []
-        for commit in self.ledger.list_commits(limit=200):
-            if commit.index_switch_state == SwitchState.SWITCHED and commit.publish_state == PublishState.PUBLISHED:
-                continue
-            meta = self.index.meta()
-            if meta.generation == commit.generation and meta.commit_id == commit.commit_id:
+        with contextlib.nullcontext() if lock_held else self._lock():
+            self._require_key()
+            self.layout.verify(self.storage)
+            fresh_host = self._get_observed_head() is None and self.index.meta().generation == 0 and self.ledger.latest_commit() is None
+            loaded = self._select_recovery_head()
+            latest = self.ledger.latest_commit()
+            if latest and (loaded is None or latest.generation > loaded.generation):
                 self.ledger.update_commit(
-                    commit.commit_id,
-                    publish_state=PublishState.PUBLISHED,
-                    index_switch_state=SwitchState.SWITCHED,
-                )
-                switched += 1
-                continue
-            loaded = None
-            try:
-                loaded = self.load_catalog(commit.generation)
-            except Exception as exc:  # noqa: BLE001
-                problems.append(f"generation {commit.generation}: {exc}")
-            if loaded is None:
-                if commit.publish_state in {PublishState.PUBLISHING, PublishState.UNCERTAIN}:
-                    self.ledger.update_commit(
-                        commit.commit_id,
-                        publish_state=PublishState.UNCERTAIN,
-                        index_switch_state=SwitchState.UNCERTAIN,
-                    )
-                    uncertain += 1
-                else:
-                    problems.append(
-                        f"generation {commit.generation}: catalog not found"
-                    )
-                continue
-            if commit.catalog_sha1 and loaded.sha1.upper() != commit.catalog_sha1.upper():
-                problems.append(
-                    f"generation {commit.generation}: digest mismatch"
-                )
-                continue
-            self.ledger.update_commit(
-                commit.commit_id,
-                catalog_sha1=loaded.sha1,
-                publish_state=PublishState.PUBLISHED,
-            )
-            if meta.generation is not None and meta.generation > commit.generation:
-                # Local index already advanced beyond this commit.
-                self.ledger.update_commit(
-                    commit.commit_id, index_switch_state=SwitchState.SWITCHED
-                )
-                switched += 1
-                continue
-            try:
-                self._install_catalog_copy(loaded)
-            except Exception as exc:  # noqa: BLE001
-                problems.append(
-                    f"generation {commit.generation}: cannot install copy: {exc}"
-                )
-                self.ledger.update_commit(
-                    commit.commit_id,
-                    publish_state=PublishState.PUBLISHED,
+                    latest.commit_id, publish_state=PublishState.UNCERTAIN,
                     index_switch_state=SwitchState.UNCERTAIN,
                 )
-                continue
-            self.ledger.update_commit(
-                commit.commit_id,
-                publish_state=PublishState.PUBLISHED,
-                index_switch_state=SwitchState.SWITCHED,
-            )
-            recovered += 1
+                uncertain += 1
+            elif loaded is not None:
+                known = self.ledger.commit_by_generation(loaded.generation)
+                meta = self.index.meta()
+                local_matches = (meta.generation, meta.commit_id) == (
+                    loaded.generation, loaded.catalog.commit_id,
+                )
+                if not (
+                    known and known.publish_state == PublishState.PUBLISHED
+                    and known.index_switch_state == SwitchState.SWITCHED and local_matches
+                ):
+                    self._record_recovered_catalog(loaded, state=SwitchState.PENDING)
+                    try:
+                        if local_matches:
+                            self._verify_index_snapshots(self.index, loaded)
+                            ok, reason = self.verify_catalog_copy(loaded, deep=True)
+                            if not ok:
+                                raise IntegrityError(reason)
+                            switched += 1
+                        else:
+                            self._install_catalog_copy(loaded)
+                            recovered += 1
+                    except Exception as exc:  # noqa: BLE001 - leave a durable pending anchor
+                        problems.append(f"generation {loaded.generation}: cannot verify/install copy: {exc}")
+                    else:
+                        self._record_recovered_catalog(loaded, state=SwitchState.SWITCHED)
+                        self.layout.save(self.ledger)
         return {
+            "generation": loaded.generation if loaded is not None else 0,
+            "fresh_host": fresh_host,
             "recovered": recovered,
             "switched": switched,
             "uncertain": uncertain,
@@ -2015,14 +2498,40 @@ def _catalog_ref(loaded: LoadedCatalog) -> ObjectRef:
         sha1=loaded.sha1,
         pick_code=loaded.info.pick_code,
         kind="CATALOG",
+        sha256=loaded.digest,
+    )
+
+
+def _same_object_ref(first: ObjectRef, second: ObjectRef) -> bool:
+    return (
+        first.object_id == second.object_id
+        and first.remote_file_id == second.remote_file_id
+        and first.remote_parent_id == second.remote_parent_id
+        and first.remote_name == second.remote_name
+        and first.size == second.size
+        and first.sha1.upper() == second.sha1.upper()
+        and first.kind == second.kind
+        and first.sha256 == second.sha256
+    )
+
+
+def _index_object_ref(record: ObjectRecord) -> ObjectRef:
+    return ObjectRef(
+        object_id=record.object_id,
+        remote_file_id=record.remote_file_id or "",
+        remote_parent_id=record.remote_parent_id or "",
+        remote_name=record.remote_name or "",
+        size=record.ciphertext_size,
+        sha1=record.ciphertext_sha1,
+        pick_code=record.pick_code or "",
+        kind=record.object_kind,
+        sha256=record.ciphertext_sha256,
     )
 
 
 def _object_record(
-    *, object_id: str, kind: str, remote: RemoteFileInfo, size: int, sha1: str
+    *, object_id: str, kind: str, remote: RemoteFileInfo, size: int, sha1: str, sha256: str
 ):
-    from app.database.index import ObjectRecord
-
     return ObjectRecord(
         object_id=object_id,
         object_kind=kind,
@@ -2033,6 +2542,7 @@ def _object_record(
         pick_code=remote.pick_code,
         ciphertext_size=size,
         ciphertext_sha1=sha1,
+        ciphertext_sha256=sha256,
         verified_at_ns=utc_now_ns(),
     )
 
@@ -2063,12 +2573,12 @@ def _file_source(path: Path) -> FilePayloadSource:
     return FilePayloadSource(path)
 
 
-def _sha1_file(path: Path) -> str:
-    digest = hashlib.sha1(usedforsecurity=False)
+def _hash_file(path: Path, algorithm: str) -> str:
+    digest = hashlib.new(algorithm, usedforsecurity=(algorithm != "sha1"))
     with Path(path).open("rb") as handle:
         while True:
             chunk = handle.read(1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
-    return digest.hexdigest().upper()
+    return digest.hexdigest()

@@ -16,7 +16,6 @@ dependencies = [
   "python-multipart>=0.0.9",
   "blake3>=0.4",
   "cryptography>=42",
-  "argon2-cffi>=23",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +35,6 @@ nasbackup = "app.cli:main"
 [tool.setuptools]
 packages = [
   "app",
-  "app.api",
   "app.backup",
   "app.core",
   "app.crypto",

@@ -9,7 +9,10 @@ Sensitive values are never returned to templates unmasked.
 from __future__ import annotations
 
 import base64
+import hmac
+import json
 import os
+import re
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -18,8 +21,9 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config import Settings
+from app.crypto.keys import parse_dataset_key
 from app.errors import IntegrityError, ValidationError
-from app.utils.atomic import FileLock, read_json, write_json
+from app.utils.atomic import FileLock, atomic_write_bytes, read_json, write_json
 
 RUNTIME_VERSION = 1
 
@@ -30,6 +34,7 @@ class RuntimeStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._dataset_keys_path = self.path.with_name("dataset-keys.json")
 
     def load_raw(self) -> dict[str, Any]:
         payload = read_json(self.path, default=None)
@@ -319,95 +324,77 @@ class RuntimeStore:
             raise ValidationError("invalid log level")
         self._patch("logging", {"level": normalized})
 
-    def repo_key(self) -> bytes | None:
-        raw = self.load_raw()
-        security = raw.get("security") if isinstance(raw.get("security"), dict) else {}
-        sealed = str(security.get("repo_key_sealed", "")).strip()
-        if sealed:
-            try:
-                envelope = base64.b64decode(sealed, validate=True)
-            except Exception as exc:  # noqa: BLE001
-                raise IntegrityError("sealed repository key is malformed") from exc
-            if len(envelope) < 12 + 32 + 16:
-                raise IntegrityError("sealed repository key is truncated")
-            nonce, ciphertext = envelope[:12], envelope[12:]
-            try:
-                key = AESGCM(self._local_secret()).decrypt(
-                    nonce, ciphertext, b"nasbackup-repo-key-v1"
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise IntegrityError("repository key cannot be unsealed") from exc
-            if len(key) != 32:
-                raise IntegrityError("repository key must be 32 bytes")
-            return key
-        # Backward-compatible plaintext field from older builds; new writes use
-        # the sealed field.  The next save migrates it.
-        value = str(security.get("repo_key_hex", "")).strip()
-        if not value:
-            return None
+    def _read_dataset_keys(self) -> dict[str, str]:
         try:
-            key = bytes.fromhex(value)
-        except ValueError as exc:
-            raise ValidationError("repository key must be hexadecimal") from exc
-        if len(key) != 32:
-            raise ValidationError("repository key must be 32 bytes")
-        return key
+            with self._dataset_keys_path.open(encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise IntegrityError("dataset key store cannot be read") from exc
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise IntegrityError("dataset key store format is invalid")
+        keys = data.get("keys")
+        if not isinstance(keys, dict) or any(not isinstance(v, str) for v in keys.values()):
+            raise IntegrityError("dataset key store format is invalid")
+        return keys
 
-    def save_repo_key(self, key_hex: str | None) -> None:
-        value = (key_hex or "").strip()
-        existing = self.repo_key()
-        if existing is not None:
-            if not value:
-                raise ValidationError(
-                    "the repository key is immutable and cannot be cleared"
-                )
-            try:
-                candidate = bytes.fromhex(value)
-            except ValueError as exc:
-                raise ValidationError("repository key must be hexadecimal") from exc
-            if len(candidate) != 32:
-                raise ValidationError("repository key must be 32 bytes")
-            if candidate != existing:
-                raise ValidationError(
-                    "the repository key is immutable; a recovery pack can only "
-                    "be imported on a blank instance"
-                )
-        if value:
-            try:
-                key = bytes.fromhex(value)
-            except ValueError as exc:
-                raise ValidationError("repository key must be hexadecimal") from exc
-            if len(key) != 32:
-                raise ValidationError("repository key must be 32 bytes")
+    @staticmethod
+    def _dataset_aad(dataset: str) -> bytes:
+        return b"nasbackup-dataset-key-v1\0" + dataset.encode("utf-8")
+
+    def _open_dataset_key(self, dataset: str, sealed: str) -> bytes:
+        try:
+            envelope = base64.b64decode(sealed, validate=True)
+            if len(envelope) != 12 + 32 + 16:
+                raise ValueError("wrong sealed key size")
+            return AESGCM(self._local_secret(create=False)).decrypt(
+                envelope[:12], envelope[12:], self._dataset_aad(dataset)
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise IntegrityError("dataset key cannot be unsealed") from exc
+
+    def dataset_key(self, dataset: str) -> bytes | None:
+        sealed = self._read_dataset_keys().get(dataset)
+        return None if sealed is None else self._open_dataset_key(dataset, sealed)
+
+    def configured_datasets(self) -> set[str]:
+        return set(self._read_dataset_keys())
+
+    def save_dataset_key(self, dataset: str, key_hex: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,254}", dataset):
+            raise ValidationError("dataset name is invalid")
+        key = parse_dataset_key(key_hex)
+        lock_path = self._dataset_keys_path.with_suffix(".json.lock")
+        with self._lock, FileLock(lock_path, timeout=10):
+            keys = self._read_dataset_keys()
+            for name, sealed in keys.items():
+                if name == dataset:
+                    if hmac.compare_digest(key, self._open_dataset_key(name, sealed)):
+                        return
+                    raise ValidationError("the dataset key is immutable")
+                if hmac.compare_digest(key, self._open_dataset_key(name, sealed)):
+                    raise ValidationError("each dataset must use a different key")
             nonce = os.urandom(12)
             sealed = AESGCM(self._local_secret()).encrypt(
-                nonce, key, b"nasbackup-repo-key-v1"
+                nonce, key, self._dataset_aad(dataset)
             )
-            self._patch(
-                "security",
-                {
-                    "repo_key_hex": "",
-                    "repo_key_sealed": base64.b64encode(
-                        nonce + sealed
-                    ).decode("ascii"),
-                },
-            )
-        else:
-            self._patch(
-                "security", {"repo_key_hex": "", "repo_key_sealed": ""}
-            )
+            keys[dataset] = base64.b64encode(nonce + sealed).decode("ascii")
+            write_json(self._dataset_keys_path, {"version": 1, "keys": keys}, mode=0o600)
 
-    def _local_secret(self) -> bytes:
+    def _local_secret(self, *, create: bool = True) -> bytes:
         path = self.path.parent / "local-key"
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, os.urandom(32))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            if not create:
+                raise IntegrityError("local key secret is missing") from None
+            with FileLock(path.with_name("local-key.lock"), timeout=10):
+                try:
+                    data = path.read_bytes()
+                except FileNotFoundError:
+                    data = os.urandom(32)
+                    atomic_write_bytes(path, data, mode=0o600)
         if len(data) != 32:
             raise IntegrityError("local key secret is malformed")
         return data
@@ -475,8 +462,5 @@ class RuntimeStore:
                 "smtp_to": alerts.get("smtp_to", ""),
                 "smtp_timeout_seconds": alerts.get("smtp_timeout_seconds", 15),
                 "smtp_subject_prefix": alerts.get("smtp_subject_prefix", "[NASB]"),
-            },
-            "security": {
-                "repo_key_configured": self.repo_key() is not None
             },
         }

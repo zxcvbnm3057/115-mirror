@@ -33,9 +33,9 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def test_schema_and_format_versions():
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
     assert DB_FORMAT_VERSION == 1
-    assert [migration.version for migration in MIGRATIONS] == [1]
+    assert [migration.version for migration in MIGRATIONS] == [1, 2]
     assert MIGRATIONS[0].statements == DDL
     assert len(DDL) > len(SCHEMA_TABLES)
 

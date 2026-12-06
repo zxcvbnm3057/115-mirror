@@ -61,16 +61,22 @@ def decode_posix(blob: bytes) -> tuple[bytes, bytes | None]:
     return access, (default if default_len else None)
 
 
-def read_acl(path: str | bytes, *, is_dir: bool) -> AclData:
+def _xattr_target(path: str | bytes | os.PathLike | int) -> dict[str, bool]:
+    # The fd already identifies the inode, so follow_symlinks is not applicable.
+    return {} if isinstance(path, int) else {"follow_symlinks": False}
+
+
+def read_acl(path: str | bytes | os.PathLike | int, *, is_dir: bool) -> AclData:
+    options = _xattr_target(path)
     try:
-        nfs4 = os.getxattr(path, NFSV4, follow_symlinks=False)
+        nfs4 = os.getxattr(path, NFSV4, **options)
         if nfs4:
             return AclData(AclType.NFSV4, nfs4)
     except OSError as exc:
         if exc.errno not in _IGNORED:
             raise AclReadError(exc.errno, f"read NFSv4 ACL failed: {exc}") from exc
     try:
-        access = os.getxattr(path, POSIX_ACCESS, follow_symlinks=False)
+        access = os.getxattr(path, POSIX_ACCESS, **options)
     except OSError as exc:
         if exc.errno in _IGNORED:
             access = b""
@@ -79,7 +85,7 @@ def read_acl(path: str | bytes, *, is_dir: bool) -> AclData:
     default: bytes | None = None
     if is_dir:
         try:
-            default = os.getxattr(path, POSIX_DEFAULT, follow_symlinks=False)
+            default = os.getxattr(path, POSIX_DEFAULT, **options)
         except OSError as exc:
             if exc.errno not in _IGNORED:
                 raise AclReadError(exc.errno, f"read default ACL failed: {exc}") from exc
@@ -89,24 +95,25 @@ def read_acl(path: str | bytes, *, is_dir: bool) -> AclData:
 
 
 def apply_acl(
-    path: str | bytes,
+    path: str | bytes | os.PathLike | int,
     *,
     acl_type: str,
     blob: bytes | None,
     is_dir: bool,
     root_mode: bool,
 ) -> None:
+    options = _xattr_target(path)
     try:
         if acl_type == AclType.POSIX and blob is not None:
             access, default = decode_posix(blob)
-            os.setxattr(path, POSIX_ACCESS, access, follow_symlinks=False)
+            os.setxattr(path, POSIX_ACCESS, access, **options)
             if is_dir:
                 if default:
-                    os.setxattr(path, POSIX_DEFAULT, default, follow_symlinks=False)
+                    os.setxattr(path, POSIX_DEFAULT, default, **options)
                 else:
                     _removexattr(path, POSIX_DEFAULT)
         elif acl_type == AclType.NFSV4 and blob is not None:
-            os.setxattr(path, NFSV4, blob, follow_symlinks=False)
+            os.setxattr(path, NFSV4, blob, **options)
         elif acl_type == AclType.NONE and not root_mode:
             # Do not add ACLs to an entry recorded without one.
             return
@@ -118,7 +125,7 @@ def apply_acl(
 
 
 def verify_acl(
-    path: str | bytes,
+    path: str | bytes | os.PathLike | int,
     *,
     acl_type: str,
     blob: bytes | None,
@@ -131,9 +138,9 @@ def verify_acl(
     return current.acl_type == acl_type and current.blob == blob
 
 
-def _removexattr(path: str | bytes, name: str) -> None:
+def _removexattr(path: str | bytes | os.PathLike | int, name: bytes) -> None:
     try:
-        os.removexattr(path, name, follow_symlinks=False)
+        os.removexattr(path, name, **_xattr_target(path))
     except OSError as exc:
         if exc.errno not in _IGNORED:
             raise

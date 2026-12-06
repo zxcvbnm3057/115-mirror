@@ -21,7 +21,6 @@ from app.database.index import IndexStore
 from app.database.ledger import LedgerStore
 from app.database.manager import Database
 from app.snapshot.layout import RemoteLayout
-from app.snapshot.stream import derive_repo_key
 from app.snapshot.zfs import ZfsAdapter
 from tests.fake115 import Fake115Config, Fake115Server
 
@@ -39,7 +38,6 @@ def _child_backup(base_url: str, token_file: str, db_path: str, ledger_path: str
     from app.database.ledger import LedgerStore
     from app.database.manager import Database
     from app.snapshot.layout import RemoteLayout
-    from app.snapshot.stream import derive_repo_key
     from app.snapshot.zfs import ZfsAdapter
 
     base = load_settings()
@@ -79,7 +77,7 @@ def _child_backup(base_url: str, token_file: str, db_path: str, ledger_path: str
                 delete_confirm_budget_seconds=5,
             ),
         ),
-        repo_key=derive_repo_key(b"k" * 32, "kill9"),
+        repo_key=b"k" * 32,
         work_dir=work_dir, fault_hook=hook,
     ).run()
     client.close()
@@ -170,7 +168,7 @@ def test_kill9_after_catalog_publish_recovers(kill9_env):
                 delete_confirm_budget_seconds=5,
             ),
         ),
-        repo_key=derive_repo_key(b"k" * 32, "kill9"),
+        repo_key=b"k" * 32,
         work_dir=kill9_env["tmp"] / "work2",
     ).run()
     assert outcome.generation >= 2

@@ -1,5 +1,7 @@
 # 边界情况清单与测试结果
 
+> 本页记录旧版测试。Python、pytest 和 nasbackup 自测命令在当时的测试容器 Shell 运行。当前验收见 [边界测试](../BOUNDARY_TESTS.md)。
+
 > **2026-12-05 更新**：本轮已补齐“崩溃/断电窗口”和“备份/恢复执行器”，并实现 115 账号级 FIFO 请求队列/指数退避。第 1 节数字、第 11 节和状态表为准；旧表中标记为范围外的执行器/崩溃项已更新。
 
 **范围**：本次交付的六个模块（115 上传下载、文件指纹、ZFS 快照、SQLite、远程快照、Web 控制台）及其组合。
@@ -545,7 +547,7 @@ dataset_guid=2416960577294659302
 
 - zfsbox `ghcr.io/pirate/zfsbox:latest` 已启动，guest `tank/data` 创建快照。
 - `tests/integration/test_zfsbox_remote.py` 通过：`check_environment`、版本、GUID、真实快照、hold、`zfs diff` 变更路径。
-- 运行方式：
+- 当时从开发容器 Shell 发起测试：
   ```bash
   NASB_ZFS_SSH_TEST=1 \
   ZFSBOX_SSH_TARGET=root@192.168.137.50 \

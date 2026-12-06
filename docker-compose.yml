@@ -1,32 +1,64 @@
+# Edit these site-specific values directly. No .env is required.
+x-nasbackup:
+  uid: &uid "REPLACE_HOST_UID"
+  gid: &gid "REPLACE_HOST_GID"
+  subuid: &subuid "REPLACE_SUBUID_START"
+  subgid: &subgid "REPLACE_SUBGID_START"
+  dataset: &dataset tank/photos
+  source: &source /mnt/tank/photos
+  data: &data /mnt/tank/nasbackup-state
+  restore: &restore /mnt/tank/nasbackup-restore
+  openzfs-ref: &openzfs-ref "REPLACE_VERIFIED_40_HEX_COMMIT"
+  kernel-security: &kernel-security "unverified"
 services:
-  nasbackup:
-    build: .
-    container_name: nasbackup
-    restart: unless-stopped
-    # Required for /dev/zfs ioctls.  Read-only source mounts and the separate
-    # restore mount still constrain file access.
+  dind:
+    build:
+      context: .
+      dockerfile: Dockerfile.dind
+      args:
+        NASB_DIND_BASE: docker:29-dind-rootless
+        NASB_HOST_UID: *uid
+        NASB_HOST_GID: *gid
+        NASB_SUBUID_START: *subuid
+        NASB_SUBGID_START: *subgid
+    # Required for stock rootless DinD nesting, NOT a host security boundary.
     privileged: true
+    userns_mode: host
+    init: true
+    restart: "no"
+    stop_grace_period: 45s
     devices:
-      - /dev/zfs:/dev/zfs
+      - /dev/zfs:/dev/zfs:rwm
+    environment:
+      NASB_ACK_KERNEL_SECURITY: *kernel-security
+      NASB_HOST_UID: *uid
+      NASB_HOST_GID: *gid
+      NASB_OPENZFS_REF: *openzfs-ref
+      NASB_ZFS_DATASET: *dataset
+      NASB_SOURCE_DIR: *source
     ports:
-      - "${NASB_WEB_PUBLISH_ADDR:-127.0.0.1}:${NASB_WEB_PORT:-8787}:${NASB_WEB_PORT:-8787}"
+      - "127.0.0.1:8787:8787"
     volumes:
-      - ./config:/config
-      # Fixed layout: config-relative data directory from config.example.toml.
-      - ./data:/config/data
-      # Example TrueNAS paths; adjust to your datasets.
-      - /mnt/tank/photos:/source/photos:ro
-      - /mnt/tank/restore:/restore
-    command:
-      - --config
-      - /config/config.toml
-      - serve
-      - --host
-      - 0.0.0.0
-      - --port
-      - "${NASB_WEB_PORT:-8787}"
+      - type: bind
+        source: *data
+        target: /deploy-input/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: *restore
+        target: /deploy-input/restore
+        bind: {create_host_path: false}
+      - type: bind
+        source: *source
+        target: *source
+        read_only: true
+        bind: {create_host_path: false}
+      - docker-data:/home/rootless/.local/share/docker
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${NASB_WEB_PORT:-8787}/healthz', timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      test: [CMD-SHELL, "test \"$$(docker inspect -f '{{.State.Health.Status}}' nasbackup 2>/dev/null)\" = healthy"]
+      start_period: 45m
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+volumes:
+  docker-data:

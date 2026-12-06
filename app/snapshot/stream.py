@@ -49,20 +49,6 @@ def derive_object_key(repository_key: bytes, salt: bytes, *, context: bytes = b"
     ).derive(repository_key)
 
 
-def derive_repo_key(master_key: bytes, repo_id: str) -> bytes:
-    """Derive an independent 32-byte repository key from the master key."""
-    if len(master_key) != 32:
-        raise ValidationError("master repository key must be 32 bytes")
-    if not repo_id:
-        raise ValidationError("repository id is required for key derivation")
-    return HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=b"nasbackup-repo-key-v1",
-        info=f"repo:{repo_id}".encode(),
-    ).derive(master_key)
-
-
 def _aad(header: bytes, index: int, length: int, *, end: bool) -> bytes:
     return (
         header

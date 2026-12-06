@@ -10,14 +10,16 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 import uuid
-from dataclasses import replace
+import warnings
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from app import __version__
 from app.config import Settings, ensure_runtime_directories, load_settings
-from app.errors import AppError, ValidationError
+from app.errors import AppError, IntegrityError, ValidationError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,16 +78,13 @@ def main(argv: list[str] | None = None) -> int:
     selftest.add_argument("--multipart", action="store_true")
     selftest.add_argument("--keep", action="store_true")
 
-    keys = sub.add_parser("keys", help="recovery pack export/import")
+    keys = sub.add_parser("keys", help="configure an independent, immutable dataset key")
     keys_sub = keys.add_subparsers(dest="keys_command", required=True)
-    keys_export = keys_sub.add_parser("export")
-    keys_export.add_argument("--repo", required=True)
-    keys_export.add_argument("--out", required=True)
-    keys_export.add_argument("--passphrase-stdin", action="store_true")
-    keys_import = keys_sub.add_parser("import")
-    keys_import.add_argument("--repo", required=True)
-    keys_import.add_argument("--file", required=True)
-    keys_import.add_argument("--passphrase-stdin", action="store_true")
+    keys_set = keys_sub.add_parser("set", help="set a 64-character hexadecimal key once")
+    keys_set.add_argument("--dataset", required=True)
+    keys_set.add_argument("--key-stdin", action="store_true", help="read the key from stdin instead of prompting")
+    keys_status = keys_sub.add_parser("status", help="show whether the dataset key is configured")
+    keys_status.add_argument("--dataset", required=True)
 
     backup = sub.add_parser("backup", help="execute a backup task")
     backup_sub = backup.add_subparsers(dest="backup_command", required=True)
@@ -95,7 +94,10 @@ def main(argv: list[str] | None = None) -> int:
     restore = sub.add_parser("restore", help="restore files from a snapshot")
     restore_sub = restore.add_subparsers(dest="restore_command", required=True)
     restore_run = restore_sub.add_parser("run")
-    restore_run.add_argument("--repo", required=True)
+    restore_source = restore_run.add_mutually_exclusive_group(required=True)
+    restore_source.add_argument("--repo", help="registered local repository ID")
+    restore_source.add_argument("--remote-root-id", help="115 folder ID for recovery without local state")
+    restore_run.add_argument("--key-stdin", action="store_true", help="read the dataset key for remote recovery from stdin")
     restore_run.add_argument("--snapshot", default=None)
     restore_run.add_argument("--target", required=True)
     restore_run.add_argument("--path", default="/", help="subtree prefix to restore")
@@ -111,7 +113,14 @@ def main(argv: list[str] | None = None) -> int:
     remote_sub = remote.add_subparsers(dest="remote_command", required=True)
     for name in ("status", "compact", "gc", "verify", "reconcile", "cleanup-history"):
         item = remote_sub.add_parser(name)
-        item.add_argument("--repo", required=True)
+        if name == "gc":
+            gc_source = item.add_mutually_exclusive_group(required=True)
+            gc_source.add_argument("--repo", help="registered local repository ID")
+            gc_source.add_argument("--remote-root-id", help="115 folder ID after loss of local state")
+            item.add_argument("--key-stdin", action="store_true", help="read the dataset key for a remote folder from stdin")
+            item.add_argument("--confirm-remote-gc", action="store_true", help="allow deletion in remote-folder mode; otherwise preview only")
+        else:
+            item.add_argument("--repo", required=True)
         if name == "compact":
             item.add_argument("--max", type=int, default=None)
     pin = remote_sub.add_parser("pin", help="pin a catalog generation for restore")
@@ -382,6 +391,8 @@ def _cloud_status(settings: Settings, user_info: bool) -> int:
 
 
 def _cloud_selftest(settings: Settings, args: argparse.Namespace) -> int:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     from app.cloud115.api import Open115Client
     from app.cloud115.download import DownloadManager
     from app.cloud115.storage import Cloud115ObjectStorage
@@ -390,6 +401,8 @@ def _cloud_selftest(settings: Settings, args: argparse.Namespace) -> int:
     from app.utils.streams import BytesPayloadSource
 
 
+    # This uploads disposable test data, not a backup from a dataset.
+    key = AESGCM.generate_key(bit_length=256)
     cloud = settings.cloud115
     if args.multipart:
         cloud = replace(
@@ -400,7 +413,11 @@ def _cloud_selftest(settings: Settings, args: argparse.Namespace) -> int:
         size = max(args.size, 2 * 1024 * 1024 + 12345)
     else:
         size = max(1, args.size)
-    data = os.urandom(size)
+    plaintext = os.urandom(size)
+    nonce = os.urandom(12)
+    cipher = AESGCM(key)
+    context = b"nasbackup-cloud-selftest-v1"
+    data = nonce + cipher.encrypt(nonce, plaintext, context)
     sha1 = hashlib.sha1(data, usedforsecurity=False).hexdigest().upper()
     tokens = TokenManager(cloud)
     client = Open115Client(cloud, tokens=tokens)
@@ -422,9 +439,9 @@ def _cloud_selftest(settings: Settings, args: argparse.Namespace) -> int:
         file_id = result.file_id
         print(f"uploaded: {result.method} file_id={file_id} size={result.size}")
         downloaded = storage.download_bytes(
-            file_id, expected_size=size, expected_sha1=sha1
+            file_id, expected_size=len(data), expected_sha1=sha1
         )
-        if downloaded != data:
+        if cipher.decrypt(downloaded[:12], downloaded[12:], context) != plaintext:
             raise ValidationError("download content mismatch")
         print("download + SHA1 verification: ok")
         print("delete request accepted; verifying")
@@ -470,18 +487,21 @@ def _cmd_remote(args: argparse.Namespace, settings: Settings) -> int:
     from app.snapshot.catalog import CatalogCodec
     from app.snapshot.layout import RemoteLayout
     from app.snapshot.remote import RemoteSnapshotService
-    from app.snapshot.stream import derive_repo_key
     from app.web.registry import RepositoryRegistry
     from app.web.runtime import RuntimeStore
 
-    effective = RuntimeStore(settings.paths.state_dir / "runtime.json").apply(settings)
+    if args.remote_command == "gc":
+        if args.remote_root_id is not None:
+            return _cmd_remote_gc(args, settings)
+        if args.key_stdin or args.confirm_remote_gc:
+            raise ValidationError("--key-stdin and --confirm-remote-gc require --remote-root-id")
+    runtime = RuntimeStore(settings.paths.state_dir / "runtime.json")
+    effective = runtime.apply(settings)
     registry = RepositoryRegistry(effective.paths.state_dir / "repositories.json")
     record = registry.get(args.repo)
     database = Database(record.db_path, create=False)
     index = IndexStore(database, record.repo_id)
-    ledger_path = Path(record.db_path).with_name(
-        f"{Path(record.db_path).stem}.ledger{Path(record.db_path).suffix}"
-    )
+    ledger_path = _repo_ledger_path(Path(record.db_path))
     ledger_db = Database(ledger_path, create=False)
     ledger = LedgerStore(ledger_db, record.repo_id)
     if args.remote_command == "status":
@@ -508,6 +528,7 @@ def _cmd_remote(args: argparse.Namespace, settings: Settings) -> int:
     from app.cloud115.token import TokenManager
     from app.cloud115.upload import UploadManager
 
+    key = _require_dataset_key(runtime, record.dataset)
     tokens = TokenManager(effective.cloud115)
     client = Open115Client(effective.cloud115, tokens=tokens)
     uploader = UploadManager(client, settings=effective.cloud115)
@@ -520,12 +541,6 @@ def _cmd_remote(args: argparse.Namespace, settings: Settings) -> int:
             repo_id=record.repo_id,
             root_id=record.remote_root_id,
         )
-        master_key = RuntimeStore(
-            effective.paths.state_dir / "runtime.json"
-        ).repo_key()
-        repo_key = (
-            derive_repo_key(master_key, record.repo_id) if master_key else None
-        )
         service = RemoteSnapshotService(
             repo_id=record.repo_id,
             storage=storage,
@@ -534,14 +549,15 @@ def _cmd_remote(args: argparse.Namespace, settings: Settings) -> int:
             layout=layout,
             work_dir=effective.paths.temp_dir / "remote" / record.repo_id,
             retention=effective.retention,
-            codec=CatalogCodec(repo_key, allow_plaintext=True),
+            codec=CatalogCodec(key),
         )
         if args.remote_command == "compact":
             result = service.set_max_remote_snapshots(args.max)
-            print(json.dumps(result.__dict__ if result else {"performed": False}, default=list))
+            print(json.dumps(asdict(result) if result else {"performed": False}, default=list))
         elif args.remote_command == "gc":
             report = service.collect_garbage()
-            print(json.dumps(report.__dict__, default=list))
+            print(json.dumps(asdict(report)))
+            return 0 if report.ok else 1
         elif args.remote_command == "verify":
             print(json.dumps(service.scan_integrity(), indent=2, default=list))
         elif args.remote_command == "cleanup-history":
@@ -560,6 +576,47 @@ def _cmd_remote(args: argparse.Namespace, settings: Settings) -> int:
         uploader.close()
         downloader.close()
         tokens.close()
+
+
+def _cmd_remote_gc(args: argparse.Namespace, settings: Settings) -> int:
+    from app.crypto.keys import parse_dataset_key
+    from app.snapshot.catalog import CatalogCodec
+    from app.snapshot.remote import RemoteSnapshotService
+    from app.web.registry import RepositoryRegistry
+    from app.web.runtime import RuntimeStore
+
+    root_id = _validate_remote_root(args.remote_root_id)
+    runtime = RuntimeStore(settings.paths.state_dir / "runtime.json")
+    effective = runtime.apply(settings)
+    registry = RepositoryRegistry(effective.paths.state_dir / "repositories.json")
+    if any(record.remote_root_id.lstrip("0") == root_id.lstrip("0") for record in registry.list()):
+        raise ValidationError("this remote folder has a local repository; use remote gc --repo instead")
+    key = parse_dataset_key(_read_dataset_key(args.key_stdin))
+    codec = CatalogCodec(key)
+    if args.confirm_remote_gc:
+        print(
+            "warning: only run remote garbage collection with exclusive repository access; "
+            "stop other backups, restores, and maintenance first",
+            file=sys.stderr,
+        )
+    with contextlib.ExitStack() as cleanup:
+        tokens, client, uploader, downloader, storage = _cloud_bundle(effective)
+        for item in (tokens, client, uploader, downloader):
+            cleanup.callback(item.close)
+        base = _remote_locator_state(effective)
+        cleanup.enter_context(_remote_locator_lock(effective, root_id))
+        layout = RemoteSnapshotService.discover_layout(storage=storage, root_id=root_id, codec=codec)
+        # Scope persisted visibility/retirement evidence to the selected locator and
+        # the authenticated repository. Do not use a remote-controlled path component.
+        scope = hashlib.sha256(f"{root_id}\0{layout.repo_id}".encode()).hexdigest()
+        directory = base / scope
+        directory.mkdir(mode=0o700, exist_ok=True)
+        service = _open_recovery_service(cleanup, effective, storage, layout, directory, codec)
+        generation = _recover_generation(service)
+        dry_run = not args.confirm_remote_gc
+        report = service.collect_garbage(dry_run=dry_run)
+        print(json.dumps({"dry_run": dry_run, "generation": generation, **asdict(report)}))
+        return 0 if report.ok else 1
 
 
 def _print_repo_status(record, index, ledger) -> None:
@@ -593,12 +650,17 @@ def _open_repo_cli(settings: Settings, repo_id: str):
     record = registry.get(repo_id)
     database = Database(record.db_path, create=False)
     index = IndexStore(database, repo_id)
-    ledger_path = Path(record.db_path).with_name(
-        f"{Path(record.db_path).stem}.ledger{Path(record.db_path).suffix}"
-    )
+    ledger_path = _repo_ledger_path(Path(record.db_path))
     ledger_db = Database(ledger_path, create=False)
     ledger = LedgerStore(ledger_db, repo_id)
     return effective, record, database, index, ledger, registry
+
+
+def _repo_ledger_path(index_path: Path) -> Path:
+    candidate = index_path.with_name("index.ledger.sqlite")
+    if candidate.exists():
+        return candidate
+    return index_path.with_name(f"{index_path.stem}.ledger{index_path.suffix}")
 
 
 def _cloud_bundle(effective: Settings):
@@ -617,100 +679,73 @@ def _cloud_bundle(effective: Settings):
     return tokens, client, uploader, downloader, storage
 
 
-def _repo_key_for(effective: Settings, repo_id: str) -> bytes | None:
-    from app.snapshot.stream import derive_repo_key
-    from app.web.runtime import RuntimeStore
+def _require_dataset_key(runtime, dataset: str) -> bytes:
+    key = runtime.dataset_key(dataset)
+    if key is None:
+        raise ValidationError("no key is configured for this dataset")
+    return key
 
-    master = RuntimeStore(effective.paths.state_dir / "runtime.json").repo_key()
-    return derive_repo_key(master, repo_id) if master else None
+
+def _read_dataset_key(from_stdin: bool) -> str:
+    if from_stdin:
+        return sys.stdin.readline(1024)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass("Dataset key (64 hex characters): ")
+        except getpass.GetPassWarning:
+            raise ValidationError("no secure terminal is available; use --key-stdin") from None
 
 
-def _read_passphrase(from_stdin: bool, prompt: str) -> str:
-    value = (
-        sys.stdin.readline().rstrip("\n")
-        if from_stdin
-        else getpass.getpass(prompt)
-    )
-    if len(value) < 12:
-        raise ValidationError("recovery passphrase must be at least 12 characters")
-    return value
+def _validate_remote_root(root_id: str) -> str:
+    if not root_id.isascii() or not root_id.isdecimal() or len(root_id) > 32:
+        raise ValidationError("remote root must be a decimal 115 folder ID")
+    if len(root_id) > 1 and root_id.startswith("0"):
+        raise ValidationError("remote root must be a canonical 115 folder ID")
+    return root_id
+
+
+def _remote_locator_state(settings: Settings) -> Path:
+    return settings.paths.state_dir / "remote-maintenance"
+
+
+def _remote_locator_lock(settings: Settings, root_id: str):
+    from app.utils.atomic import FileLock
+
+    return FileLock(_remote_locator_state(settings) / f"{root_id}.lock", timeout=30)
 
 
 def _cmd_keys(args: argparse.Namespace, settings: Settings) -> int:
-    from app.crypto.keys import (
-        create_recovery_pack,
-        extract_master_key,
-        key_payload,
-        open_recovery_pack,
-    )
     from app.web.runtime import RuntimeStore
 
-    effective, record, database, index, ledger, registry = _open_repo_cli(
-        settings, args.repo
-    )
-    runtime = RuntimeStore(effective.paths.state_dir / "runtime.json")
-    try:
-        if args.keys_command == "export":
-            master = runtime.repo_key()
-            if master is None:
-                raise ValidationError("repository key is not configured")
-            catalogs = [
-                {
-                    "generation": commit.generation,
-                    "commit_id": commit.commit_id,
-                    "digest": commit.catalog_digest,
-                }
-                for commit in ledger.list_commits(16)
-            ]
-            passphrase = _read_passphrase(
-                args.passphrase_stdin, "Recovery passphrase: "
-            )
-            data = create_recovery_pack(
-                passphrase,
-                key_payload(
-                    repo_id=record.repo_id,
-                    remote_root_id=record.remote_root_id,
-                    master_key=master,
-                    catalogs=catalogs,
-                ),
-            )
-            target = Path(args.out)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            os.chmod(target, 0o600)
-            print(f"wrote recovery pack: {target}")
-            return 0
-        passphrase = _read_passphrase(args.passphrase_stdin, "Recovery passphrase: ")
-        payload = open_recovery_pack(
-            passphrase, Path(args.file).read_bytes()
-        )
-        if str(payload.get("remote_root_id")) != record.remote_root_id:
-            raise ValidationError("recovery pack remote root does not match repository")
-        master = extract_master_key(payload, record.repo_id)
-        runtime.save_repo_key(master.hex())
-        print("recovery pack imported; repository key updated")
-        return 0
-    finally:
-        ledger.close() if hasattr(ledger, "close") else None
-        database.close()
+    runtime = RuntimeStore(settings.paths.state_dir / "runtime.json")
+    if args.keys_command == "set":
+        runtime.save_dataset_key(args.dataset, _read_dataset_key(args.key_stdin))
+        print("dataset key configured; keep an offline copy of the key and remote folder ID")
+    else:
+        print("configured" if runtime.dataset_key(args.dataset) is not None else "not configured")
+    return 0
 
 
 def _cmd_backup(args: argparse.Namespace, settings: Settings) -> int:
     from app.backup.engine import BackupExecutor
+    from app.backup.service import ExecutableBackupEngine
     from app.snapshot.layout import RemoteLayout
     from app.snapshot.zfs import ZfsAdapter
+    from app.web.runtime import RuntimeStore
 
     effective, record, database, index, ledger, registry = _open_repo_cli(
         settings, args.repo
     )
     tokens = client = uploader = downloader = storage = None
     try:
+        key = _require_dataset_key(RuntimeStore(effective.paths.state_dir / "runtime.json"), record.dataset)
+        ExecutableBackupEngine._check_source_binding(effective.zfs, record.dataset)
         tokens, client, uploader, downloader, storage = _cloud_bundle(effective)
         layout = RemoteLayout.load(ledger) or RemoteLayout.ensure(
             storage=storage, ledger=ledger, repo_id=record.repo_id,
             root_id=record.remote_root_id,
         )
-        key = _repo_key_for(effective, record.repo_id)
 
         def progress(phase: str, done: int, total: int, message: str) -> None:
             print(f"[{phase}] {done}/{total} {message}", flush=True)
@@ -779,40 +814,126 @@ def _cmd_backup(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _cmd_restore(args: argparse.Namespace, settings: Settings) -> int:
+    from app.crypto.keys import parse_dataset_key
+    from app.utils.atomic import FileLock
+    from app.web.runtime import RuntimeStore
+
+    runtime = RuntimeStore(settings.paths.state_dir / "runtime.json")
+    with contextlib.ExitStack() as cleanup:
+        if args.remote_root_id is not None:
+            _validate_remote_root(args.remote_root_id)
+            key = parse_dataset_key(_read_dataset_key(args.key_stdin))
+            effective = runtime.apply(settings)
+            cleanup.enter_context(_remote_locator_lock(effective, args.remote_root_id))
+            print(
+                "warning: pause backup, retention, and garbage collection for this "
+                "repository on other hosts while recovering; fresh recovery cannot lock them",
+                file=sys.stderr,
+            )
+        else:
+            if args.key_stdin:
+                raise ValidationError("--key-stdin is only used with --remote-root-id")
+            effective, record, database, index, ledger, _ = _open_repo_cli(settings, args.repo)
+            cleanup.callback(database.close)
+            cleanup.callback(ledger.db.close)
+            key = _require_dataset_key(runtime, record.dataset)
+            ledger_path = ledger.db.path
+            cleanup.enter_context(FileLock(ledger_path.with_name(f"{ledger_path.name}.remote.lock"), timeout=30))
+        tokens, client, uploader, downloader, storage = _cloud_bundle(effective)
+        for item in (tokens, client, uploader, downloader):
+            cleanup.callback(item.close)
+        if args.remote_root_id is not None:
+            index = _recover_remote_restore_index(
+                cleanup, effective, storage, root_id=args.remote_root_id, key=key,
+            )
+        return _restore_from_index(args, index, storage, key)
+
+
+def _recover_remote_restore_index(cleanup, settings, storage, *, root_id, key):
+    from app.snapshot.catalog import CatalogCodec
+    from app.snapshot.remote import RemoteSnapshotService
+
+    codec = CatalogCodec(key)
+    layout = RemoteSnapshotService.discover_layout(storage=storage, root_id=root_id, codec=codec)
+    directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+        prefix="restore-recovery-", dir=settings.paths.temp_dir,
+    )))
+    service = _open_recovery_service(cleanup, settings, storage, layout, directory, codec)
+    generation = _recover_generation(service)
+    print(
+        f"warning: recovered highest authenticated complete visible generation {generation}; "
+        "without local history, a rollback that hides newer generations cannot be ruled out",
+        file=sys.stderr,
+    )
+    return service.index
+
+
+def _open_recovery_service(cleanup, settings, storage, layout, directory, codec):
+    from app.database.index import IndexStore
+    from app.database.ledger import LedgerStore
+    from app.database.manager import Database
+    from app.errors import NotFoundError
+    from app.snapshot.remote import RemoteSnapshotService
+
+    database = cleanup.enter_context(Database(directory / "index.sqlite"))
+    ledger_db = cleanup.enter_context(Database(directory / "ledger.sqlite"))
+    database.ensure_schema()
+    ledger_db.ensure_schema()
+    index = IndexStore(database, layout.repo_id)
+    try:
+        index.meta()
+    except NotFoundError:
+        index.initialize()
+    return RemoteSnapshotService(
+        repo_id=layout.repo_id,
+        storage=storage,
+        ledger=LedgerStore(ledger_db, layout.repo_id),
+        index=index,
+        layout=layout,
+        work_dir=directory / "work",
+        retention=settings.retention,
+        codec=codec,
+    )
+
+
+def _recover_generation(service) -> int:
+    result = service.recover_commits()
+    generation = result.get("generation")
+    if not generation or result.get("problems") or result.get("uncertain"):
+        reason = "; ".join(result.get("problems") or [])
+        raise IntegrityError(f"no complete remote generation could be recovered{': ' + reason if reason else ''}")
+    if service.index.meta().generation != generation:
+        raise IntegrityError("the recovered index does not match the authenticated generation")
+    return generation
+
+
+def _restore_from_index(args, index, storage, key):
     from app.restore.engine import RestoreExecutor
 
-    effective, record, database, index, ledger, registry = _open_repo_cli(
-        settings, args.repo
+    snapshot_id = args.snapshot
+    if snapshot_id is None:
+        snapshot = index.latest_snapshot()
+        if snapshot is None:
+            raise ValidationError("no restorable snapshot is available")
+        snapshot_id = snapshot.snapshot_id
+    report = RestoreExecutor(
+        index=index,
+        storage=storage,
+        repository_key=key,
+        target_root=args.target,
+        overwrite=args.overwrite,
+        apply_owner=args.apply_owner,
+        root_mode=args.root_mode,
+    ).restore(snapshot_id, prefix=args.path.encode("utf-8", "surrogateescape"))
+    print(
+        f"restored files={report.restored_files} dirs={report.restored_directories} "
+        f"symlinks={report.restored_symlinks}"
     )
-    tokens = client = uploader = downloader = storage = None
-    try:
-        tokens, client, uploader, downloader, storage = _cloud_bundle(effective)
-        key = _repo_key_for(effective, record.repo_id)
-        snapshot_id = args.snapshot or index.latest_snapshot().snapshot_id  # type: ignore[union-attr]
-        prefix = args.path.encode("utf-8", "surrogateescape")
-        report = RestoreExecutor(
-            index=index,
-            storage=storage,
-            repository_key=key,
-            target_root=args.target,
-            overwrite=args.overwrite,
-            apply_owner=args.apply_owner,
-            root_mode=args.root_mode,
-        ).restore(snapshot_id, prefix=prefix)
-        print(
-            f"restored files={report.restored_files} dirs={report.restored_directories} "
-            f"symlinks={report.restored_symlinks}"
-        )
-        for skipped in report.skipped:
-            print("skipped:", skipped)
-        for failure in report.failures:
-            print("failure:", failure, file=sys.stderr)
-        return 0 if not report.failures else 1
-    finally:
-        for item in (storage, downloader, uploader, client, tokens):
-            if item is not None:
-                with contextlib.suppress(Exception):
-                    item.close()
+    for skipped in report.skipped:
+        print("skipped:", skipped)
+    for failure in report.failures:
+        print("failure:", failure, file=sys.stderr)
+    return 0 if not report.failures else 1
 
 
 def _configure_logging(settings: Settings) -> None:

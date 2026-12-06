@@ -10,7 +10,6 @@ from typing import Any
 from app.backup.engine import BackupExecutor
 from app.errors import BlockedError
 from app.snapshot.layout import RemoteLayout
-from app.snapshot.stream import derive_repo_key
 from app.snapshot.zfs import ZfsAdapter
 
 
@@ -29,6 +28,9 @@ class ExecutableBackupEngine:
         self._lock = threading.RLock()
 
     def request_backup(self, record) -> str:
+        if self.context.runtime.dataset_key(record.dataset) is None:
+            raise BlockedError("a dataset key is required before starting a backup")
+        self._check_source_binding(self.context.effective_settings().zfs, record.dataset)
         event = threading.Event()
         pause = threading.Event()
         with self._lock:
@@ -69,12 +71,21 @@ class ExecutableBackupEngine:
             raise BlockedError("no backup is running for this repository")
         event.set()
 
+    @staticmethod
+    def _check_source_binding(settings, dataset: str) -> None:
+        if settings.mount_root is not None and settings.dataset != dataset:
+            raise BlockedError("the explicit ZFS mount root belongs to the configured dataset only")
+
     def _run(self, repo_id: str, job_id: str) -> dict[str, Any]:
         ctx = self.context
         record = ctx.registry.get(repo_id)
+        repo_key = ctx.runtime.dataset_key(record.dataset)
+        if repo_key is None:
+            raise BlockedError("a dataset key is required before starting a backup")
+        effective = ctx.effective_settings()
+        self._check_source_binding(effective.zfs, record.dataset)
         handle = ctx.open_repo(repo_id)
         storage = ctx.storage()
-        effective = ctx.effective_settings()
         layout = RemoteLayout.load(handle.ledger)
         if layout is None:
             layout = RemoteLayout.ensure(
@@ -88,8 +99,6 @@ class ExecutableBackupEngine:
             pause_event = self._pause.get(repo_id) or threading.Event()
             self._cancel[repo_id] = cancel_event
             self._pause[repo_id] = pause_event
-        master = ctx.runtime.repo_key()
-        repo_key = derive_repo_key(master, repo_id) if master else None
         zfs = ZfsAdapter(replace(effective.zfs, dataset=record.dataset))
 
         def progress(phase: str, done: int, total: int, message: str) -> None:

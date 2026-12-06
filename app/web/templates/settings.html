@@ -45,31 +45,15 @@
 </div>
 
 <section class="panel">
-  <h2>仓库加密密钥</h2>
-  <p class="muted small">用于 AES-256-GCM 封装目录索引。未配置时索引明文存储（仅建议开发测试）。密钥丢失将无法读取已加密目录索引。</p>
-  <div class="two-col">
-    <form method="post" action="/settings/recovery/export" class="stack compact" data-confirm="恢复包包含仓库密钥，请保存在 NAS 与 115 之外；继续？">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <h3>导出恢复包</h3>
-      <label>仓库<select name="repo">{% for item in repos %}<option value="{{ item.repo_id }}">{{ item.name }} ({{ item.repo_id }})</option>{% endfor %}</select></label>
-      <label>口令（至少 12 位，独立保管）<input type="password" name="passphrase" minlength="12" required></label>
-      <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认导出</label>
-      <button class="primary" type="submit">下载 Argon2id 恢复包</button>
-    </form>
-    <form method="post" action="/settings/recovery/import" enctype="multipart/form-data" class="stack compact" data-confirm="导入会替换当前仓库主密钥；确认继续？">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <h3>导入恢复包</h3>
-      <label>仓库<select name="repo">{% for item in repos %}<option value="{{ item.repo_id }}">{{ item.name }} ({{ item.repo_id }})</option>{% endfor %}</select></label>
-      <label>恢复包文件<input type="file" name="file" accept=".nbkey,application/octet-stream" required></label>
-      <label>口令<input type="password" name="passphrase" minlength="12" required></label>
-      <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认导入</label>
-      <button class="primary" type="submit">导入并解锁</button>
-    </form>
-  </div>
-  <form method="post" action="/settings/repo-key" class="stack compact" data-confirm="更改仓库密钥会使既有加密目录索引不可读；确认继续？">
+  <h2>数据集加密密钥</h2>
+  <p class="muted small">每个数据集使用独立、固定的 32 字节密钥，用于加密备份文件和目录索引。请使用密码管理器或 <code>openssl rand -hex 32</code> 生成密钥，并在 NAS 和 115 之外安全保管密钥及远端仓库文件夹 ID。保存后密钥不可更改、清除或从此页面导出。</p>
+  {% if dataset_keys %}<p>已配置：{% for dataset in dataset_keys %}<code>{{ dataset }}</code>{{ '、' if not loop.last else '' }}{% endfor %}</p>{% endif %}
+  <form method="post" action="/settings/dataset-key" class="stack compact" data-confirm="数据集密钥保存后不可更改；确认继续？">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>32 字节密钥（仅首次设置；设置后不可更改/清除）<input name="repo_key_hex" placeholder="{{ '已配置（不可更改）' if repo_key_configured else '未配置' }}"></label>
-    <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认首次设置仓库密钥</label>
+    <label>ZFS 数据集<input name="dataset" list="dataset-options" placeholder="pool/dataset" required></label>
+    <datalist id="dataset-options">{% for dataset in datasets if dataset not in dataset_keys %}<option value="{{ dataset }}">{% endfor %}</datalist>
+    <label>密钥（64 个十六进制字符）<input type="password" name="key_hex" minlength="64" maxlength="64" pattern="[0-9A-Fa-f]{64}" autocomplete="off" required></label>
+    <label class="check"><input type="checkbox" name="confirm" value="yes" required> 我已安全保存密钥，并确认设置</label>
     <button class="primary" type="submit">保存密钥</button>
   </form>
 </section>

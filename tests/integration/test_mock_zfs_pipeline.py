@@ -43,7 +43,6 @@ from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
 from app.snapshot.remote import RemoteSnapshotService
-from app.snapshot.stream import derive_repo_key
 from app.snapshot.zfs import ZfsAdapter, ZfsError
 from tests.fake115 import Fake115Config, Fake115Server
 
@@ -145,7 +144,7 @@ def pipeline(tmp_path):
     layout = RemoteLayout.ensure(
         storage=storage, ledger=ledger, repo_id="mockrepo", root_id=root.file_id
     )
-    repo_key = derive_repo_key(b"m" * 32, "mockrepo")
+    repo_key = b"m" * 32
     service = RemoteSnapshotService(
         repo_id="mockrepo",
         storage=storage,
@@ -317,7 +316,7 @@ def _record_snapshot(
                         plaintext_size=fp.size,
                         plaintext_sha1=fp.sha1,
                         plaintext_blake3=fp.blake3,
-                        encrypted_size=fp.size + 16,
+                        encrypted_size=uploaded.size,
                         crypto_format_version=1,
                         encrypted_header=b"hdr",
                     )
@@ -331,7 +330,7 @@ def _record_snapshot(
                         remote_file_id=uploaded.file_id,
                         remote_name=uploaded.name,
                         pick_code=uploaded.pick_code,
-                        ciphertext_size=fp.size + 16,
+                        ciphertext_size=uploaded.size,
                         ciphertext_sha1=digest,
                         verified_at_ns=1,
                     )
@@ -343,7 +342,7 @@ def _record_snapshot(
                         object_id=object_id,
                         file_cipher_offset=0,
                         object_offset=0,
-                        segment_length=fp.size + 16,
+                        segment_length=uploaded.size,
                     )
                 ])
                 contents[digest] = content_id

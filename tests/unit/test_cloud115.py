@@ -159,6 +159,16 @@ def test_oss_signing(tmp_path):
         client.close()
 
 
+def test_folder_iteration_rejects_empty_page_before_list_end(monkeypatch):
+    from app.cloud115.api import FilePage, Open115Client
+    from app.errors import UpstreamError
+
+    client = object.__new__(Open115Client)
+    monkeypatch.setattr(client, "list_files", lambda *_args, **_kwargs: FilePage((), 1, 0, 1150))
+    with pytest.raises(UpstreamError, match="incomplete"):
+        list(client.iter_folder("folder"))
+
+
 def test_download_helpers(tmp_path):
     assert _content_range_start("bytes 10-19/100") == 10
     assert _content_range_start(None) is None

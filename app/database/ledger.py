@@ -480,15 +480,24 @@ class LedgerStore:
         return _commit(row) if row is not None else None
 
     def latest_commit(
-        self, *, conn: sqlite3.Connection | None = None
+        self, *, published_only: bool = False, conn: sqlite3.Connection | None = None
     ) -> CatalogCommit | None:
+        where = "WHERE publish_state = ? " if published_only else ""
         row = self._conn(conn).execute(
             "SELECT commit_id, task_id, generation, catalog_object_id, "
             "catalog_sha1, catalog_digest, sqlite_backup_object_id, "
             "publish_state, index_switch_state FROM catalog_commits "
-            "ORDER BY generation DESC, rowid DESC LIMIT 1"
+            f"{where}ORDER BY generation DESC, rowid DESC LIMIT 1",
+            (PublishState.PUBLISHED,) if published_only else (),
         ).fetchone()
         return _commit(row) if row is not None else None
+
+    def published_generations(self, *, conn: sqlite3.Connection | None = None) -> set[int]:
+        rows = self._conn(conn).execute(
+            "SELECT generation FROM catalog_commits WHERE publish_state = ?",
+            (PublishState.PUBLISHED,),
+        )
+        return {int(row[0]) for row in rows}
 
     def list_commits(
         self, limit: int = 100, *, conn: sqlite3.Connection | None = None
@@ -965,8 +974,11 @@ class LedgerStore:
     # ------------------------------------------------------------------
     # Repository configuration (JSON)
     # ------------------------------------------------------------------
-    def get_config(self, key: str, default: Any = None) -> Any:
-        row = self.db.connection.execute(
+    def get_config(
+        self, key: str, default: Any = None, *, conn: sqlite3.Connection | None = None,
+        strict: bool = False,
+    ) -> Any:
+        row = self._conn(conn).execute(
             'SELECT value_json FROM repository_config '
             'WHERE repo_id = ? AND "key" = ?',
             (self.repo_id, key),
@@ -975,7 +987,9 @@ class LedgerStore:
             return default
         try:
             return json.loads(row[0])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise ValidationError(f"repository configuration {key!r} is malformed") from exc
             return default
 
     def set_config(

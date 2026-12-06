@@ -25,7 +25,7 @@
     <input type="hidden" name="repo" value="{{ repo }}">
     <input type="hidden" name="snapshot" value="{{ snapshot }}">
     <div class="grid2">
-      <label>恢复目标绝对路径（恢复盘）<input name="target" placeholder="/restore/dataset" required></label>
+      <label>恢复目标绝对路径（须位于 {{ restore_root }} 下）<input name="target" placeholder="{{ restore_root }}/dataset" required></label>
       <label>子树路径前缀<input name="path" value="{{ path }}"></label>
     </div>
     <div class="grid2">

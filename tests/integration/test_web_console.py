@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import replace
 
 import pytest
@@ -58,6 +59,9 @@ def web(tmp_path):
     registry = RepositoryRegistry(tmp_path / "data" / "state" / "repositories.json")
     reader = FakeContentReader()
     settings = settings_for(tmp_path)
+    restore_root = tmp_path / "trusted-restore"
+    restore_root.mkdir()
+    settings = replace(settings, web=replace(settings.web, restore_root=restore_root))
     app = create_app(settings=settings, storage_override=storage, content_reader=reader)
     with TestClient(app) as client:
         password = setup_admin(client)
@@ -154,6 +158,45 @@ def test_repo_pages_browse_compare_restore(web):
     assert web["registry"].get("repo1").max_remote_snapshots == 1
 
 
+def test_web_restore_validates_target_and_blocks_without_dataset_key(web):
+    seed_repo(web["tmp"], web["storage"], web["registry"], repo_id="repo1")
+    client = web["client"]
+    root = web["settings"].web.restore_root
+    page = client.get("/restore?repo=repo1&snapshot=s1")
+    assert str(root) in page.text
+    form = {
+        "repo": "repo1", "snapshot": "s1", "path": "/a.txt",
+        "confirm": "yes", "csrf_token": extract_csrf(page.text),
+    }
+    outside = web["tmp"] / "not-a-restore-target"
+    for target in (root, outside, root / ".." / outside.name):
+        response = client.post(
+            "/restore/run", data={**form, "target": str(target)}, follow_redirects=False,
+        )
+        assert response.status_code == 303
+        assert "err=" in response.headers["location"]
+    assert not outside.exists()
+    assert not any(job["kind"] == "restore" for job in client.get("/api/running").json()["jobs"])
+
+    target = root / "test-restore"
+    response = client.post(
+        "/restore/run", data={**form, "target": str(target)}, follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert "scheduled" in response.headers["location"]
+    # The seeded fixture advertises nonempty data but the Web runtime has no decryption key.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        jobs = client.get("/api/running").json()["jobs"]
+        job = next(job for job in jobs if job["kind"] == "restore")
+        if job["status"] != "RUNNING":
+            break
+        time.sleep(0.01)
+    assert job["status"] == "BLOCKED"
+    assert "no key is configured for this dataset" in job["error"]
+    assert not target.exists()
+
+
 def test_csrf_rejection_and_settings_audit(web):
     client = web["client"]
     # Missing CSRF must not change settings.
@@ -239,7 +282,7 @@ def test_web_backup_trigger_runs_executable_engine(tmp_path):
     root_id = storage.add_folder("backup-target")
     settings = settings_for(tmp_path, zfs=True)
     app = create_app(settings=settings, storage_override=storage)
-    RuntimeStore(settings.paths.state_dir / "runtime.json").save_repo_key("a" * 64)
+    RuntimeStore(settings.paths.state_dir / "runtime.json").save_dataset_key("tank/web", "a" * 64)
     with TestClient(app) as client:
         setup_admin(client)
         page = client.get("/tasks/new")
@@ -346,40 +389,23 @@ def test_runtime_settings_are_editable_in_console(web):
     assert imported.expires_at > 0
 
 
-def test_recovery_pack_export_and_import_in_console(web):
-    record, _db, _index, _ledger, _layout = seed_repo(
-        web["tmp"], web["storage"], web["registry"], repo_id="keys", task_id="keys-task"
-    )
-    web["app"].state.context.runtime.save_repo_key("a" * 64)
+def test_dataset_key_settings_do_not_disclose_key(web):
     client = web["client"]
     page = client.get("/settings")
     csrf = extract_csrf(page.text)
-    exported = client.post(
-        "/settings/recovery/export",
-        data={
-            "repo": record.repo_id,
-            "passphrase": "correct horse battery",
-            "confirm": "yes",
-            "csrf_token": csrf,
-        },
-    )
-    assert exported.status_code == 200
-    assert exported.content.startswith(b"NBKEY1\n\x00")
-    imported = client.post(
-        "/settings/recovery/import",
-        data={
-            "repo": record.repo_id,
-            "passphrase": "correct horse battery",
-            "confirm": "yes",
-            "csrf_token": csrf,
-        },
-        files={
-            "file": (
-                "keys.nbkey",
-                exported.content,
-                "application/octet-stream",
-            )
-        },
-        follow_redirects=False,
-    )
-    assert imported.status_code == 303
+    key = "ab" * 32
+    path = "/settings/dataset-key"
+    data = {"dataset": "tank/keys", "key_hex": key, "csrf_token": csrf}
+    denied = client.post(path, data=data, follow_redirects=False)
+    assert denied.status_code == 303 and "err=" in denied.headers["location"]
+    data["confirm"] = "yes"
+    assert client.post(path, data=data, follow_redirects=False).status_code == 303
+    runtime = web["app"].state.context.runtime
+    assert runtime.dataset_key("tank/keys") == bytes.fromhex(key)
+    assert runtime.dataset_key("tank/other") is None
+    data["key_hex"] = "cd" * 32
+    denied = client.post(path, data=data, follow_redirects=False)
+    assert denied.status_code == 303 and "err=" in denied.headers["location"]
+    page = client.get("/settings")
+    assert "tank/keys" in page.text and key not in page.text
+    assert key not in (web["app"].state.context.settings.paths.log_dir / "audit.jsonl").read_text()

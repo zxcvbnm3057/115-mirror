@@ -1,0 +1,25 @@
+ARG NASB_DIND_BASE=docker:29-dind-rootless
+FROM ${NASB_DIND_BASE}
+
+USER root
+ARG NASB_HOST_UID
+ARG NASB_HOST_GID
+ARG NASB_SUBUID_START
+ARG NASB_SUBGID_START
+COPY scripts/dind-identity.sh /usr/local/bin/dind-identity
+RUN sh /usr/local/bin/dind-identity "$NASB_HOST_UID" "$NASB_HOST_GID" \
+      "$NASB_SUBUID_START" "$NASB_SUBGID_START"
+
+# A curated build context, not a host repo bind or a Docker socket bind.
+COPY Dockerfile .dockerignore pyproject.toml README.md /inner-build/
+COPY app /inner-build/app
+COPY config/config.example.toml /inner-build/config/config.example.toml
+COPY scripts/dind-app-check.py /inner-build/scripts/dind-app-check.py
+COPY scripts/dind-entrypoint.sh /usr/local/bin/nasbackup-dind
+
+ENV HOME=/home/rootless \
+    XDG_RUNTIME_DIR=/home/rootless/run \
+    DOCKER_HOST=unix:///home/rootless/run/docker.sock \
+    DOCKER_TLS_CERTDIR=""
+USER ${NASB_HOST_UID}:${NASB_HOST_GID}
+ENTRYPOINT ["sh", "/usr/local/bin/nasbackup-dind"]

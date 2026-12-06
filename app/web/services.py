@@ -21,12 +21,6 @@ from typing import Any, Protocol
 from app.backup.service import ExecutableBackupEngine
 from app.config import Settings
 from app.core.contracts import ObjectStorage
-from app.crypto.keys import (
-    create_recovery_pack,
-    extract_master_key,
-    key_payload,
-    open_recovery_pack,
-)
 from app.database.index import IndexStore
 from app.database.ledger import LedgerStore
 from app.database.manager import Database
@@ -38,17 +32,21 @@ from app.errors import (
     NotFoundError,
     ValidationError,
 )
-from app.restore.engine import RestoreContentReader, RestoreExecutor
+from app.restore.engine import RestoreContentReader, RestoreExecutor, restore_target_parts
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout
 from app.snapshot.remote import RemoteSnapshotService
-from app.snapshot.stream import derive_repo_key
+from app.utils.atomic import FileLock
 from app.web.alerts import AlertService
 from app.web.audit import AuditLog
 from app.web.registry import RepositoryRecord, RepositoryRegistry
 from app.web.runtime import RuntimeStore
 
 logger = logging.getLogger(__name__)
+
+
+class RestoreJobError(AppError):
+    code = "RESTORE_FAILED"
 
 
 class BackupEngine(Protocol):
@@ -349,9 +347,11 @@ class AppContext:
             return self.storage_override  # type: ignore[return-value]
         return self.cloud().storage
 
-    def _repo_key(self, repo_id: str) -> bytes | None:
-        master = self.runtime.repo_key()
-        return derive_repo_key(master, repo_id) if master else None
+    def _dataset_key(self, record: RepositoryRecord) -> bytes:
+        key = self.runtime.dataset_key(record.dataset)
+        if key is None:
+            raise BlockedError("no key is configured for this dataset")
+        return key
 
     # -------------------------------------------------------------- repos/jobs
     def _ledger_path(self, db_path: Path) -> Path:
@@ -388,6 +388,7 @@ class AppContext:
         with handle.lock:
             if handle._remote is not None:
                 return handle._remote
+            key = self._dataset_key(handle.record)
             effective = self.effective_settings()
             storage = self.storage()
             layout = RemoteLayout.load(handle.ledger) or RemoteLayout.ensure(
@@ -405,10 +406,7 @@ class AppContext:
                 layout=layout,
                 work_dir=effective.paths.temp_dir / "remote" / repo_id,
                 retention=effective.retention,
-                codec=CatalogCodec(
-                    self._repo_key(repo_id),
-                    allow_plaintext=self._repo_key(repo_id) is None,
-                ),
+                codec=CatalogCodec(key),
             )
             handle._remote = service
             return service
@@ -418,7 +416,7 @@ class AppContext:
         return RestoreExecutor(
             index=index,
             storage=self.storage(),
-            repository_key=self._repo_key(record.repo_id),
+            repository_key=self._dataset_key(record),
             target_root=self.effective_settings().paths.temp_dir
             / "restore"
             / record.repo_id,
@@ -549,6 +547,8 @@ class AppContext:
         apply_owner: bool = False,
         root_mode: bool = False,
     ) -> str:
+        trusted_root = self.settings.web.restore_root
+        target = str(trusted_root.joinpath(*restore_target_parts(trusted_root, target)))
         cancel_event = threading.Event()
         pause_event = threading.Event()
 
@@ -558,21 +558,27 @@ class AppContext:
                 self.progress.update(
                     job_id, phase="RESTORING", message="restoring"
                 )
-                report = RestoreExecutor(
-                    index=handle.index,
-                    storage=self.storage(),
-                    repository_key=self._repo_key(repo_id),
-                    target_root=target,
-                    overwrite=overwrite,
-                    apply_owner=apply_owner,
-                    root_mode=root_mode,
-                    cancel_event=cancel_event,
-                    pause_event=pause_event,
-                ).restore(
-                    snapshot_id,
-                    prefix=prefix.encode("utf-8", "surrogateescape"),
-                )
-                return {
+                key = self._dataset_key(handle.record)
+                # Hold the repository mutation/GC lock as a crash-safe restore
+                # pin. The local index and referenced objects stay stable.
+                ledger_path = handle.ledger.db.path
+                with FileLock(ledger_path.with_name(f"{ledger_path.name}.remote.lock"), timeout=30):
+                    report = RestoreExecutor(
+                        index=handle.index,
+                        storage=self.storage(),
+                        repository_key=key,
+                        target_root=target,
+                        trusted_root=trusted_root,
+                        overwrite=overwrite,
+                        apply_owner=apply_owner,
+                        root_mode=root_mode,
+                        cancel_event=cancel_event,
+                        pause_event=pause_event,
+                    ).restore(
+                        snapshot_id,
+                        prefix=prefix.encode("utf-8", "surrogateescape"),
+                    )
+                result = {
                     "message": (
                         f"restored {report.restored_files} files, "
                         f"{report.restored_directories} dirs, "
@@ -581,15 +587,26 @@ class AppContext:
                     "failures": list(report.failures),
                     "skipped": list(report.skipped),
                 }
+                if report.failures:
+                    self.progress.update(job_id, metrics=result)
+                    raise RestoreJobError(
+                        f"{len(report.failures)} restore entries failed; "
+                        f"{result['message']}; first error: {report.failures[0]}"
+                    )
+                return result
             finally:
-                self._restore_controls.pop(repo_id, None)
+                with self._active_lock:
+                    self._restore_controls.pop(repo_id, None)
 
-        self._restore_controls[repo_id] = (cancel_event, pause_event)
-        try:
-            job_id = self.submit(repo_id, "restore", operation)
-        except BaseException:
-            self._restore_controls.pop(repo_id, None)
-            raise
+        with self._active_lock:
+            if repo_id in self._active:
+                raise ConflictError("the repository already has a running job")
+            self._restore_controls[repo_id] = (cancel_event, pause_event)
+            try:
+                job_id = self.submit(repo_id, "restore", operation)
+            except BaseException:
+                self._restore_controls.pop(repo_id, None)
+                raise
         self.audit.record(
             "restore.run",
             target=repo_id,
@@ -603,7 +620,8 @@ class AppContext:
         return job_id
 
     def control_restore(self, repo_id: str, action: str) -> None:
-        control = self._restore_controls.get(repo_id)
+        with self._active_lock:
+            control = self._restore_controls.get(repo_id)
         if control is None:
             raise BlockedError("no restore is running for this repository")
         cancel_event, pause_event = control
@@ -813,50 +831,3 @@ class AppContext:
         job_id = self.submit(repo_id, "verify", operation)
         self.audit.record("storage.verify", target=repo_id)
         return job_id
-
-    def export_recovery_pack(self, repo_id: str, passphrase: str) -> bytes:
-        record = self.registry.get(repo_id)
-        master = self.runtime.repo_key()
-        if master is None:
-            raise ConfigError("repository key is not configured")
-        catalogs: list[dict[str, Any]] = []
-        with contextlib.suppress(Exception):
-            for commit in self.open_repo(repo_id).ledger.list_commits(16):
-                catalogs.append(
-                    {
-                        "generation": commit.generation,
-                        "commit_id": commit.commit_id,
-                        "digest": commit.catalog_digest,
-                    }
-                )
-        payload = key_payload(
-            repo_id=record.repo_id,
-            remote_root_id=record.remote_root_id,
-            master_key=master,
-            catalogs=catalogs,
-        )
-        data = create_recovery_pack(passphrase, payload)
-        self.audit.record(
-            "settings.recovery_export",
-            target=repo_id,
-            details={"bytes": len(data)},
-        )
-        return data
-
-    def import_recovery_pack(
-        self, repo_id: str, data: bytes, passphrase: str
-    ) -> None:
-        record = self.registry.get(repo_id)
-        payload = open_recovery_pack(passphrase, data)
-        if str(payload.get("remote_root_id")) != record.remote_root_id:
-            raise ValidationError(
-                "recovery pack remote root does not match this repository"
-            )
-        master = extract_master_key(payload, repo_id)
-        self.runtime.save_repo_key(master.hex())
-        self.invalidate_repo(repo_id)
-        self.audit.record(
-            "settings.recovery_import",
-            target=repo_id,
-            details={"key_versions": len(payload.get("keys", []))},
-        )

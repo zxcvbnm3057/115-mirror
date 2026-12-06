@@ -7,11 +7,12 @@ import secrets
 import shutil
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -354,7 +355,8 @@ async def task_new_submit(
         )
         if max_snapshots is not None and max_snapshots < 1:
             raise ValidationError("max remote snapshots must be positive")
-        adapter = _zfs(request)
+        dataset = dataset.strip()
+        adapter = _zfs(request, dataset=dataset)
         environment = adapter.check_environment()
         if not environment.ok:
             raise ValidationError(
@@ -886,6 +888,7 @@ async def restore_page(
         history=history,
         restore_available=not isinstance(ctx.content_reader, UnavailableContentReader),
         restore_job=ctx.job_for_repo(repo) if repo else None,
+        restore_root=str(ctx.settings.web.restore_root),
     )
 
 
@@ -1070,8 +1073,8 @@ async def settings_page(request: Request):
         tokens=tokens,
         admin=request.app.state.auth.admin_username(),
         sessions=request.app.state.auth.active_session_count(),
-        repo_key_configured=ctx.runtime.repo_key() is not None,
-        repos=ctx.registry.list(),
+        dataset_keys=sorted(ctx.runtime.configured_datasets()),
+        datasets=sorted({record.dataset for record in ctx.registry.list()}),
         runtime_settings=ctx.effective_settings(),
         reconcile_job=ctx.job_for_repo("__all__"),
     )
@@ -1382,85 +1385,26 @@ async def settings_alerts(
     return RedirectResponse("/settings?msg=alert+settings+updated", status_code=303)
 
 
-@router.post("/settings/repo-key")
-async def settings_repo_key(
+@router.post("/settings/dataset-key")
+async def settings_dataset_key(
     request: Request,
-    repo_key_hex: str = Form(""),
+    dataset: str = Form(""),
+    key_hex: str = Form(""),
     confirm: str = Form(""),
     csrf_token: str = Form(""),
 ):
     check_csrf(request, csrf_token)
     ctx = context(request)
-    if repo_key_hex.strip() and confirm != "yes":
-        raise ValidationError("setting a repository key requires explicit confirmation")
-    ctx.runtime.save_repo_key(repo_key_hex.strip() or None)
-    for record in ctx.registry.list():
-        ctx.invalidate_repo(record.repo_id)
-    ctx.audit.record(
-        "settings.repo_key",
-        details={"configured": bool(repo_key_hex.strip())},
-        client_ip=client_ip(request),
-    )
-    return RedirectResponse("/settings?msg=repository+key+updated", status_code=303)
-
-
-@router.post("/settings/recovery/export")
-async def settings_recovery_export(
-    request: Request,
-    repo: str = Form(...),
-    passphrase: str = Form(...),
-    confirm: str = Form(""),
-    csrf_token: str = Form(""),
-):
-    check_csrf(request, csrf_token)
     if confirm != "yes":
-        raise ValidationError("recovery pack export requires explicit confirmation")
-    if len(passphrase) < 12:
-        raise ValidationError("recovery passphrase must be at least 12 characters")
-    ctx = context(request)
-    data = ctx.export_recovery_pack(repo, passphrase)
+        raise ValidationError("setting a dataset key requires explicit confirmation")
+    dataset = dataset.strip()
+    ctx.runtime.save_dataset_key(dataset, key_hex)
     ctx.audit.record(
-        "settings.recovery_export",
-        target=repo,
-        details={"bytes": len(data)},
+        "settings.dataset_key",
+        target=dataset,
         client_ip=client_ip(request),
     )
-    return Response(
-        data,
-        media_type="application/octet-stream",
-        headers={
-            "Content-Disposition": f'attachment; filename="nasb-recovery-{repo}.nbkey"',
-            "Cache-Control": "no-store",
-        },
-    )
-
-
-@router.post("/settings/recovery/import")
-async def settings_recovery_import(
-    request: Request,
-    repo: str = Form(...),
-    passphrase: str = Form(...),
-    confirm: str = Form(""),
-    file: UploadFile = File(...),  # noqa: B008
-    csrf_token: str = Form(""),
-):
-    check_csrf(request, csrf_token)
-    if confirm != "yes":
-        raise ValidationError("recovery pack import requires explicit confirmation")
-    if len(passphrase) < 12:
-        raise ValidationError("recovery passphrase must be at least 12 characters")
-    data = await file.read(1 * 1024 * 1024 + 1)
-    if len(data) > 1 * 1024 * 1024:
-        raise ValidationError("recovery pack is too large")
-    ctx = context(request)
-    ctx.import_recovery_pack(repo, data, passphrase)
-    ctx.audit.record(
-        "settings.recovery_import",
-        target=repo,
-        details={"bytes": len(data)},
-        client_ip=client_ip(request),
-    )
-    return RedirectResponse("/settings?msg=recovery+pack+imported", status_code=303)
+    return RedirectResponse("/settings?msg=dataset+key+configured", status_code=303)
 
 
 @router.post("/settings/password")
@@ -1531,10 +1475,15 @@ def _clear_session_cookies(request: Request, response) -> None:
     response.delete_cookie("nasb_csrf", path="/")
 
 
-def _zfs(request: Request):
+def _zfs(request: Request, *, dataset: str | None = None):
     from app.snapshot.zfs import ZfsAdapter
 
-    return ZfsAdapter(request.state.settings.zfs)
+    settings = request.state.settings.zfs
+    if dataset is not None:
+        if settings.mount_root is not None and settings.dataset != dataset:
+            raise ValidationError("the explicit ZFS mount root belongs to the configured dataset only")
+        settings = replace(settings, dataset=dataset)
+    return ZfsAdapter(settings)
 
 
 def _db_size(path: Path) -> int:

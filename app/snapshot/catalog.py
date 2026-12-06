@@ -1,9 +1,8 @@
 """Versioned remote catalog (`目录索引`) and manifest formats.
 
 A catalog is the atomic commit record of one generation.  It references the
-SQLite backup and one manifest per recovery point.  Catalogs are small and are
-sealed with AES-256-GCM when a repository key is configured (plaintext is
-allowed only explicitly for development/tests).
+SQLite backup and one manifest per recovery point. Catalogs are sealed with
+AES-256-GCM under the dataset key.
 
 Manifests are streamed as gzip-compressed JSON-lines with a header and a
 SHA-256 footer so they can be produced and read with bounded memory.  The
@@ -27,9 +26,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.errors import IntegrityError, ValidationError
 
-CATALOG_FORMAT_VERSION = 1
+CATALOG_FORMAT_VERSION = 2
 MANIFEST_FORMAT_VERSION = 1
-CATALOG_MAGIC = b"NBCAT\x01"
+CATALOG_MAGIC = b"NBCAT\x02"
+RETIREMENT_MAGIC = b"NBRET\x01"
 MANIFEST_HEADER = "nasb-manifest"
 
 
@@ -54,6 +54,7 @@ class ObjectRef:
     sha1: str
     pick_code: str = ""
     kind: str = "DATA"
+    sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -69,13 +70,18 @@ class ObjectRef:
             sha1=str(payload["sha1"]).upper(),
             pick_code=str(payload.get("pick_code", "")),
             kind=str(payload.get("kind", "DATA")),
+            sha256=str(payload.get("sha256", "")).lower(),
         )
 
     def validate(self) -> None:
-        if not self.object_id or not self.remote_file_id or not self.remote_parent_id:
+        if not self.object_id or not self.remote_file_id or not self.remote_parent_id or not self.remote_name:
             raise ValidationError("object reference is incomplete")
-        if self.size < 0 or len(self.sha1) != 40:
+        if self.size <= 0 or len(self.sha1) != 40 or any(c not in "0123456789ABCDEF" for c in self.sha1.upper()):
             raise ValidationError("object reference size/SHA1 is invalid")
+        if self.kind != "DATA" and (
+            len(self.sha256) != 64 or any(c not in "0123456789abcdef" for c in self.sha256)
+        ):
+            raise ValidationError("metadata reference is missing a strong digest")
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +127,10 @@ class CatalogSnapshot:
         if self.commit_order < 1:
             raise ValidationError("invalid catalog commit order")
         self.manifest.validate()
+        if self.manifest.kind != "MANIFEST" or not self.snapshot_id or not self.source_snapshot_guid:
+            raise ValidationError("invalid snapshot or manifest identity")
+        if (self.parent_snapshot_id is None) != (self.snapshot_type == "BASE"):
+            raise ValidationError("snapshot type does not match its parent")
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +143,9 @@ class Catalog:
     baseline_snapshot_guid: str
     snapshots: tuple[CatalogSnapshot, ...]
     sqlite_backup: ObjectRef
+    layout_ids: tuple[str, ...]
     prev_catalog: ObjectRef | None = None
+    retired_objects: tuple[ObjectRef, ...] = ()
     format_version: int = CATALOG_FORMAT_VERSION
 
     @property
@@ -155,7 +167,9 @@ class Catalog:
             "baseline_snapshot_guid": self.baseline_snapshot_guid,
             "snapshots": [item.to_dict() for item in self.snapshots],
             "sqlite_backup": self.sqlite_backup.to_dict(),
+            "layout_ids": list(self.layout_ids),
             "prev_catalog": self.prev_catalog.to_dict() if self.prev_catalog else None,
+            "retired_objects": [item.to_dict() for item in self.retired_objects],
         }
 
     @classmethod
@@ -171,11 +185,13 @@ class Catalog:
                 CatalogSnapshot.from_dict(item) for item in payload["snapshots"]
             ),
             sqlite_backup=ObjectRef.from_dict(payload["sqlite_backup"]),
+            layout_ids=tuple(str(item) for item in payload["layout_ids"]),
             prev_catalog=(
                 ObjectRef.from_dict(payload["prev_catalog"])
                 if payload.get("prev_catalog")
                 else None
             ),
+            retired_objects=tuple(ObjectRef.from_dict(item) for item in payload["retired_objects"]),
             format_version=int(payload.get("format_version", 0)),
         )
 
@@ -186,101 +202,110 @@ class Catalog:
             )
         if not self.repo_id or self.generation < 1 or not self.commit_id:
             raise ValidationError("catalog identity is incomplete")
-        if self.snapshots:
-            previous: CatalogSnapshot | None = None
-            for item in self.snapshots:
-                item.validate()
-                if previous is not None and item.commit_order <= previous.commit_order:
-                    raise ValidationError("catalog snapshots are not ordered")
-                previous = item
+        if not self.snapshots:
+            raise ValidationError("catalog does not contain a recovery point")
+        if len(self.layout_ids) != 5 or not all(self.layout_ids) or len(set(self.layout_ids)) != 5:
+            raise ValidationError("catalog repository layout identity is incomplete")
+        if (self.prev_catalog is None) != (self.generation == 1):
+            raise ValidationError("catalog predecessor is inconsistent with its generation")
+        if self.prev_catalog is not None:
+            self.prev_catalog.validate()
+            if self.prev_catalog.kind != "CATALOG":
+                raise ValidationError("invalid catalog predecessor kind")
+        previous: CatalogSnapshot | None = None
+        snapshot_ids: set[str] = set()
+        manifest_ids: set[str] = set()
+        for item in self.snapshots:
+            item.validate()
+            if previous is not None and item.commit_order <= previous.commit_order:
+                raise ValidationError("catalog snapshots are not ordered")
+            if item.snapshot_id in snapshot_ids or item.manifest.remote_file_id in manifest_ids:
+                raise ValidationError("catalog contains duplicate recovery identities")
+            if item.parent_snapshot_id is not None and item.parent_snapshot_id not in snapshot_ids:
+                raise ValidationError("catalog references an unknown snapshot parent")
+            snapshot_ids.add(item.snapshot_id)
+            manifest_ids.add(item.manifest.remote_file_id)
+            previous = item
         self.sqlite_backup.validate()
-        if self.snapshots and self.snapshots[0].snapshot_type != "BASE":
+        if self.sqlite_backup.kind != "DATABASE_BACKUP":
+            raise ValidationError("invalid catalog SQLite copy kind")
+        if self.snapshots[0].snapshot_type != "BASE":
             raise ValidationError("catalog chain must start with a BASE snapshot")
+        if self.baseline_snapshot_guid not in {s.source_snapshot_guid for s in self.snapshots}:
+            raise ValidationError("catalog baseline is not retained")
+        retired_ids: set[str] = set()
+        for item in self.retired_objects:
+            item.validate()
+            if (item.kind not in {"DATA", "MANIFEST"} or item.remote_file_id in manifest_ids
+                    or item.remote_file_id in retired_ids):
+                raise ValidationError("catalog has an invalid or ambiguous retired object")
+            retired_ids.add(item.remote_file_id)
 
 
 class CatalogCodec:
     """Seal/unseal catalog JSON.
 
-    Header layout: ``NBCAT\\x01`` | version (u8=1) | flags (u8: bit0 AES-GCM) |
-    nonce (12 bytes, encrypted only) | plaintext SHA-256 (32 bytes) | payload.
+    Header layout: ``NBCAT\\x02`` | nonce (12 bytes) | AEAD payload.
     """
 
-    def __init__(self, key: bytes | None, *, allow_plaintext: bool = True) -> None:
+    def __init__(self, key: bytes | None) -> None:
         if key is not None and len(key) != 32:
             raise ValidationError("repository key must be 32 bytes")
         self.key = key
-        self.allow_plaintext = allow_plaintext
 
     def encode(self, catalog: Catalog) -> bytes:
         catalog.validate()
         raw = json.dumps(
             catalog.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
-        digest = hashlib.sha256(raw).digest()
         if self.key is None:
-            if not self.allow_plaintext:
-                raise ValidationError(
-                    "catalog encryption requires a repository key"
-                )
-            flags = 0
-            nonce = b""
-            payload = raw
-        else:
-            flags = 1
-            nonce = os.urandom(12)
-            header = (
-                CATALOG_MAGIC
-                + bytes([1, flags])
-                + nonce
-                + digest
-            )
-            payload = AESGCM(self.key).encrypt(nonce, raw, header)
-        header = CATALOG_MAGIC + bytes([1, flags]) + nonce + digest
-        return header + payload
+            raise ValidationError("catalog encryption requires a repository key")
+        nonce = os.urandom(12)
+        return CATALOG_MAGIC + nonce + AESGCM(self.key).encrypt(nonce, raw, CATALOG_MAGIC)
 
     def decode(self, blob: bytes) -> Catalog:
-        if len(blob) < len(CATALOG_MAGIC) + 2 + 32:
+        if len(blob) < len(CATALOG_MAGIC) + 12 + 16:
             raise IntegrityError("catalog object is truncated")
         if not blob.startswith(CATALOG_MAGIC):
             raise IntegrityError("catalog magic/version is not recognized")
         offset = len(CATALOG_MAGIC)
-        version = blob[offset]
-        flags = blob[offset + 1]
-        offset += 2
-        if version != 1:
-            raise IntegrityError(f"unsupported catalog container version {version}")
-        if flags & ~1:
-            raise IntegrityError("catalog flags are not recognized")
-        nonce = b""
-        if flags & 1:
-            nonce = blob[offset : offset + 12]
-            offset += 12
-        digest = blob[offset : offset + 32]
-        offset += 32
-        payload = blob[offset:]
-        header = blob[:offset]
-        if flags & 1:
-            if self.key is None:
-                raise IntegrityError(
-                    "catalog is encrypted but no repository key is configured"
-                )
-            try:
-                raw = AESGCM(self.key).decrypt(nonce, payload, header)
-            except Exception as exc:  # noqa: BLE001 - AEAD failure is integrity
-                raise IntegrityError("catalog authentication failed") from exc
-        else:
-            raw = payload
-        if hashlib.sha256(raw).digest() != digest:
-            raise IntegrityError("catalog plaintext digest mismatch")
+        if self.key is None:
+            raise IntegrityError("catalog is encrypted but no repository key is configured")
+        try:
+            raw = AESGCM(self.key).decrypt(blob[offset:offset + 12], blob[offset + 12:], CATALOG_MAGIC)
+        except Exception as exc:  # noqa: BLE001 - AEAD failure is integrity
+            raise IntegrityError("catalog authentication failed") from exc
         try:
             payload_obj = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise IntegrityError("catalog JSON is malformed") from exc
-        if not isinstance(payload_obj, dict):
-            raise IntegrityError("catalog JSON root is not an object")
-        catalog = Catalog.from_dict(payload_obj)
-        catalog.validate()
+            if not isinstance(payload_obj, dict):
+                raise ValueError("catalog JSON root is not an object")
+            catalog = Catalog.from_dict(payload_obj)
+            catalog.validate()
+        except (KeyError, TypeError, ValueError, AttributeError, ValidationError) as exc:
+            raise IntegrityError("catalog JSON or schema is malformed") from exc
         return catalog
+
+    def encode_retirement(self, ref: ObjectRef, catalog_blob: bytes) -> bytes:
+        """Seal a distinct authorization; copying a catalog cannot forge it."""
+        if self.key is None:
+            raise ValidationError("catalog retirement requires a repository key")
+        raw = json.dumps({"ref": ref.to_dict(), "catalog": _b64(catalog_blob)},
+                         separators=(",", ":")).encode()
+        nonce = os.urandom(12)
+        return RETIREMENT_MAGIC + nonce + AESGCM(self.key).encrypt(nonce, raw, RETIREMENT_MAGIC)
+
+    def decode_retirement(self, blob: bytes) -> tuple[ObjectRef, bytes]:
+        if self.key is None or not blob.startswith(RETIREMENT_MAGIC):
+            raise IntegrityError("catalog retirement authentication failed")
+        offset = len(RETIREMENT_MAGIC)
+        try:
+            raw = AESGCM(self.key).decrypt(blob[offset:offset + 12], blob[offset + 12:], RETIREMENT_MAGIC)
+            payload = json.loads(raw)
+            ref = ObjectRef.from_dict(payload["ref"])
+            ref.validate()
+            return ref, _unb64(payload["catalog"])
+        except Exception as exc:  # noqa: BLE001 - normalize AEAD and parsing failures
+            raise IntegrityError("catalog retirement authentication failed") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +470,7 @@ class ManifestReader:
             raise IntegrityError("manifest header format is not recognized")
         if int(payload.get("version", 0)) != MANIFEST_FORMAT_VERSION:
             raise IntegrityError("manifest version is not supported")
+        self._hash.update(line.encode("utf-8"))
         self.header = ManifestHeader(
             repo_id=str(payload["repo_id"]),
             snapshot_id=str(payload["snapshot_id"]),
@@ -485,6 +511,8 @@ class ManifestReader:
             raise IntegrityError("manifest entry count does not match the footer")
         if str(self._footer.get("sha256", "")) != self._hash.hexdigest():
             raise IntegrityError("manifest digest does not match the footer")
+        if self._readline():
+            raise IntegrityError("manifest has trailing data")
 
     def close(self) -> None:
         self._gzip.close()
