@@ -4,11 +4,10 @@
 
 ```text
 Linux/OpenZFS 宿主（rootful Docker）
-  → 受信任的特权外层（使用外部传入的 UID/GID 启动 rootless dockerd）
-    → 非特权内层应用（namespaced capability，直通 /dev/zfs，源数据只读）
+  → 应用容器（直通 /dev/zfs，源数据只读，恢复卷独立）
 ```
 
-`zoned_uid` 限制 dataset 可见性，`zfs allow` 与命名空间内 capability 共同限制操作。外层本身仍是高信任组件；内层隔离不等于保护宿主免受外层失陷。一个实例对应一个实际挂载的源 dataset；数值身份与宿主准备详见[部署](DEPLOYMENT.md)。
+应用按一个源 dataset 执行备份和快照清理。ZFS 命令入口使用固定参数和精确快照名。容器可访问宿主 ZFS，应用的检查属于业务约束。部署步骤见[部署](DEPLOYMENT.md)。
 
 ## 本地快照与加密
 

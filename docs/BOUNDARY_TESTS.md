@@ -21,8 +21,8 @@ env -u NASB_REAL_115 python -m pytest -q
 
 ## 目标宿主验收（本地回归不能替代）
 
-- 按[部署步骤](DEPLOYMENT.md#3-启动验收和停止)在非生产 dataset 构建镜像并启动。检查两层 UID/GID 映射、`/dev/zfs` 透传、真实快照视图可读，与未授权 dataset 不可见。
-- 在授权范围内实测 `snapshot`、`hold`、`diff`、`release`、单快照销毁；确认生产快照和外部 hold 未受影响，并按实际文件权限验证读取和恢复。
+- 按[部署步骤](DEPLOYMENT.md#3-启动验收和停止)在非生产 dataset 构建镜像并启动。检查 `/dev/zfs` 直通、源目录只读、真实快照视图可读和恢复卷可写。
+- 在测试 dataset 实测 `snapshot`、`hold`、`diff`、`release` 和单快照销毁，确认外部快照与 hold 未受影响。
 - 用专用 115 根目录跑首次备份、增量、空状态恢复与保留/GC 演练。先预览删除计划，并核对未过期恢复点仍可恢复。
 
 ## 历史记录

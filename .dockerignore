@@ -13,11 +13,10 @@ token.yaml
 *.token
 .env
 
-# Only send the Dockerfiles and sources they explicitly consume. In particular,
+# Only send the Dockerfile and sources it explicitly consumes. In particular,
 # do not transmit host bind inputs, tokens, or configs to a BuildKit session.
 **
 !Dockerfile
-!Dockerfile.dind
 !.dockerignore
 !pyproject.toml
 !README.md
@@ -25,9 +24,5 @@ token.yaml
 !app/**
 !config
 !config/config.example.toml
-!scripts
-!scripts/dind-identity.sh
-!scripts/dind-entrypoint.sh
-!scripts/dind-app-check.py
 **/__pycache__
 **/*.pyc

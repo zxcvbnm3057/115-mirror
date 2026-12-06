@@ -1,10 +1,9 @@
 """Safe CLI adapter around OpenZFS userland.
 
-All ZFS interaction lives here (requirement 2.2): the adapter builds fixed
-argument arrays, never uses a shell, validates every user-controlled name and
-keeps destructive operations restricted to a single, explicitly configured
-snapshot of the configured dataset.  ``zfs diff -FH`` parsing preserves path
-bytes and reverses libzfs' ``\\ooo o`` escaping.
+The adapter calls fixed commands via :class:`ZfsCommand` and keeps destructive
+operations restricted to a single snapshot of the configured dataset.
+``zfs diff -FH`` parsing preserves path bytes and reverses libzfs' ``\\ooo o``
+escaping.
 
 Environment failures are reported through :class:`ZfsEnvironment` instead of
 being raised, because the service must pause scheduling and show a reason
@@ -17,20 +16,27 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import subprocess
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
 
 from app.config import ZfsSettings
 from app.errors import ValidationError, ZfsEnvironmentError, ZfsError, ZfsHoldError
+from app.snapshot.zfs_command import CommandResult as CommandResult
+from app.snapshot.zfs_command import (
+    CommandRunner,
+    ZfsCommand,
+    ZfsCommandError,
+    validate_dataset,
+    validate_hold_tag,
+    validate_snapshot_component,
+    validate_snapshot_full_name,
+)
+from app.snapshot.zfs_command import validate_property as validate_property
 from app.utils.time import UTC, utc_now, utc_stamp
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_PROPERTY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:_-]*$")
 _LINK_DELTA_RE = re.compile(rb"\(([+-])(\d{1,9})\)")
 _FILE_TYPE_BYTES = frozenset(c.encode("ascii") for c in "BC/>|@P=F?")
 _CHANGE_TYPES = {
@@ -48,89 +54,6 @@ class ZfsDiffType(StrEnum):
     REMOVED = "REMOVED"
     MODIFIED = "MODIFIED"
     RENAMED = "RENAMED"
-
-
-@dataclass(frozen=True, slots=True)
-class CommandResult:
-    """Raw result of one CLI invocation."""
-
-    argv: tuple[str, ...]
-    returncode: int
-    stdout: bytes = b""
-    stderr: bytes = b""
-
-
-class CommandRunner(Protocol):
-    """Injection point for tests and the in-memory mock backend."""
-
-    def run(
-        self, argv: Sequence[str], *, timeout: float | None = None
-    ) -> CommandResult: ...
-
-
-class SubprocessRunner:
-    """Run ``argv`` directly (``shell=False``) and return raw bytes."""
-
-    def run(
-        self, argv: Sequence[str], *, timeout: float | None = None
-    ) -> CommandResult:
-        args = tuple(str(arg) for arg in argv)
-        try:
-            completed = subprocess.run(
-                args,
-                capture_output=True,
-                timeout=timeout,
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ZfsCommandError(
-                f"command timed out after {timeout}s: {' '.join(args)}",
-                argv=args,
-                returncode=None,
-                stdout=exc.stdout or b"",
-                stderr=exc.stderr or b"",
-            ) from exc
-        except OSError as exc:
-            raise ZfsCommandError(
-                f"cannot execute {args[0]}: {exc}",
-                argv=args,
-                returncode=None,
-                stderr=str(exc).encode("utf-8", "replace"),
-            ) from exc
-        return CommandResult(
-            argv=args,
-            returncode=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
-        )
-
-
-class ZfsCommandError(ZfsError):
-    """A ZFS command returned a non-zero status or could not be executed."""
-
-    code = "ZFS_COMMAND"
-    http_status = 500
-
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        argv: Sequence[str] = (),
-        returncode: int | None = None,
-        stdout: bytes = b"",
-        stderr: bytes = b"",
-    ) -> None:
-        self.argv = tuple(str(arg) for arg in argv)
-        self.returncode = returncode
-        self.stdout = bytes(stdout)
-        self.stderr = bytes(stderr)
-        details = {
-            "argv": list(self.argv),
-            "returncode": returncode,
-            "stderr": self.stderr.decode("utf-8", "replace")[:2000],
-        }
-        super().__init__(message or "zfs command failed", details=details)
 
 
 class ZfsDiffParseError(ZfsError):
@@ -194,73 +117,6 @@ class ZfsEnvironment:
 # ---------------------------------------------------------------------------
 # Validation helpers
 # ---------------------------------------------------------------------------
-
-
-def _has_forbidden_control(value: str) -> bool:
-    return any(ch.isspace() or ord(ch) < 0x20 or ch == "\x7f" for ch in value)
-
-
-def validate_dataset(dataset: str) -> str:
-    """Validate a dataset path (no options, whitespace, NUL or ``@``)."""
-    if not isinstance(dataset, str) or not dataset:
-        raise ValidationError("dataset must be a non-empty string")
-    if dataset.startswith("-"):
-        raise ValidationError(f"dataset must not start with '-': {dataset!r}")
-    if "\x00" in dataset or _has_forbidden_control(dataset):
-        raise ValidationError("dataset must not contain whitespace or control characters")
-    if "@" in dataset:
-        raise ValidationError("dataset must not contain '@'")
-    if dataset.startswith("/") or dataset.endswith("/"):
-        raise ValidationError(f"invalid dataset path: {dataset!r}")
-    for component in dataset.split("/"):
-        if component in {"", ".", ".."}:
-            raise ValidationError(f"invalid dataset path component in {dataset!r}")
-    return dataset
-
-
-def validate_snapshot_component(value: str, *, field: str = "snapshot name") -> str:
-    """Validate a single ZFS snapshot name component."""
-    if not isinstance(value, str) or not value:
-        raise ValidationError(f"{field} must be a non-empty string")
-    if len(value) > 255:
-        raise ValidationError(f"{field} must be at most 255 characters")
-    if value.startswith("-"):
-        raise ValidationError(f"{field} must not start with '-'")
-    if _has_forbidden_control(value):
-        raise ValidationError(f"{field} must not contain whitespace or control characters")
-    if any(ch in value for ch in "/@#,%") or "\x00" in value:
-        raise ValidationError(f"{field} contains a forbidden character")
-    if value in {".", ".."}:
-        raise ValidationError(f"{field} must not be '.' or '..'")
-    return value
-
-
-def validate_snapshot_full_name(full_name: str) -> tuple[str, str]:
-    """Split and validate ``dataset@snapshot``; return ``(dataset, name)``."""
-    if not isinstance(full_name, str) or "@" not in full_name:
-        raise ValidationError(f"invalid snapshot name: {full_name!r}")
-    dataset, _, name = full_name.partition("@")
-    return validate_dataset(dataset), validate_snapshot_component(name)
-
-
-def validate_hold_tag(tag: str) -> str:
-    """Validate a ``zfs hold`` tag."""
-    if not isinstance(tag, str) or not tag:
-        raise ValidationError("hold tag must be a non-empty string")
-    if len(tag) > 256:
-        raise ValidationError("hold tag must be at most 256 characters")
-    if tag.startswith("-"):
-        raise ValidationError("hold tag must not start with '-'")
-    if _has_forbidden_control(tag) or "\x00" in tag:
-        raise ValidationError("hold tag must not contain whitespace or control characters")
-    return tag
-
-
-def validate_property(prop: str) -> str:
-    """Validate a ZFS property name."""
-    if not isinstance(prop, str) or not _PROPERTY_RE.fullmatch(prop):
-        raise ValidationError(f"invalid ZFS property name: {prop!r}")
-    return prop
 
 
 def snapshot_name(prefix: str, task_id: str, when: datetime | None = None) -> str:
@@ -482,9 +338,9 @@ class ZfsAdapter:
 
     Args:
         settings: Immutable ZFS configuration.
-        runner: Command runner; defaults to :class:`SubprocessRunner` (or a
-            self-registered :class:`~app.snapshot.mock.MockZfsRunner` when
-            ``settings.mock`` is true).
+        runner: Optional test runner. When unset, ``settings.mock`` selects a
+            :class:`~app.snapshot.mock.MockZfsRunner`; otherwise ZfsCommand
+            invokes the binary directly.
         device_path: Host ZFS control device checked by ``check_environment``.
     """
 
@@ -501,51 +357,19 @@ class ZfsAdapter:
         self.prefix = settings.snapshot_prefix
         self.timeout = settings.command_timeout_seconds
         self.device_path = Path(device_path)
-        if runner is None:
-            if settings.mock:
-                from app.snapshot.mock import MockZfsRunner
+        if runner is None and settings.mock:
+            from app.snapshot.mock import MockZfsRunner
 
-                mock_runner = MockZfsRunner()
-                if settings.dataset:
-                    mock_runner.set_dataset(settings.dataset)
-                runner = mock_runner
-            else:
-                runner = SubprocessRunner()
+            mock_runner = MockZfsRunner()
+            if settings.dataset:
+                mock_runner.set_dataset(settings.dataset)
+            runner = mock_runner
         self.runner = runner
-
-    # -- command plumbing -------------------------------------------------
+        self._command = ZfsCommand(binary=settings.binary, timeout=self.timeout, runner=runner)
 
     @property
     def binary(self) -> str:
         return self.settings.binary
-
-    def _invoke(
-        self, args: Sequence[str], *, timeout: float | None = None
-    ) -> CommandResult:
-        argv = (self.binary, *(str(arg) for arg in args))
-        if any("\x00" in arg for arg in argv):
-            raise ZfsError("refusing to execute a command containing NUL")
-        return self.runner.run(
-            argv, timeout=self.timeout if timeout is None else timeout
-        )
-
-    def _run(self, args: Sequence[str], *, timeout: float | None = None) -> CommandResult:
-        result = self._invoke(args, timeout=timeout)
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", "replace").strip()
-            message = (
-                f"{' '.join(result.argv)} failed with exit code {result.returncode}"
-            )
-            if stderr:
-                message = f"{message}: {stderr[:1000]}"
-            raise ZfsCommandError(
-                message,
-                argv=result.argv,
-                returncode=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-            )
-        return result
 
     # -- validation -------------------------------------------------------
 
@@ -553,14 +377,6 @@ class ZfsAdapter:
         if not self.dataset:
             raise ZfsEnvironmentError("no ZFS dataset is configured")
         return validate_dataset(self.dataset)
-
-    def _validate_object_name(self, name: str) -> str:
-        if not isinstance(name, str) or not name:
-            raise ValidationError("ZFS object name must be a non-empty string")
-        if "@" in name:
-            dataset, component = validate_snapshot_full_name(name)
-            return f"{dataset}@{component}"
-        return validate_dataset(name)
 
     def _resolve_snapshot(
         self, snapshot: str | SnapshotInfo
@@ -588,16 +404,10 @@ class ZfsAdapter:
 
     def get_property(self, name: str, prop: str) -> str:
         """Return a ZFS property value (``''``/``'-'`` means unset)."""
-        prop = validate_property(prop)
-        name = self._validate_object_name(name)
         return self._get_property(name, prop, parseable=False)
 
     def _get_property(self, name: str, prop: str, *, parseable: bool) -> str:
-        args = ["get", "-H"]
-        if parseable:
-            args.append("-p")
-        args += ["-o", "value", prop, name]
-        result = self._run(args)
+        result = self._command.get_property(name, prop, parseable=parseable)
         return result.stdout.decode("utf-8", "surrogateescape").strip()
 
     def _snapshot_creation_ns(self, full_name: str) -> int:
@@ -636,7 +446,7 @@ class ZfsAdapter:
             "dataset": self.dataset,
         }
         try:
-            result = self._invoke(["version"])
+            result = self._command.version(check=False)
         except ZfsError as exc:
             info.update(version="", error=exc.message)
             return info
@@ -680,7 +490,7 @@ class ZfsAdapter:
 
         zfs_version = ""
         try:
-            result = self._invoke(["version"])
+            result = self._command.version(check=False)
         except ZfsError as exc:
             problems.append(f"cannot run {self.binary} version: {exc.message}")
         else:
@@ -812,7 +622,7 @@ class ZfsAdapter:
         dataset = self._require_dataset()
         component = validate_snapshot_component(name)
         full_name = f"{dataset}@{component}"
-        self._run(["snapshot", full_name])
+        self._command.snapshot(full_name)
         guid = self._snapshot_guid(full_name)
         creation_ns = self._snapshot_creation_ns(full_name)
         return SnapshotInfo(
@@ -853,18 +663,7 @@ class ZfsAdapter:
     def get_snapshot(self, name: str | SnapshotInfo) -> SnapshotInfo | None:
         """Return a snapshot by component/full name, or ``None`` if absent."""
         _, _, full_name = self._resolve_snapshot(name)
-        result = self._invoke(
-            [
-                "list",
-                "-H",
-                "-p",
-                "-o",
-                "name,guid,creation",
-                "-t",
-                "snapshot",
-                full_name,
-            ]
-        )
+        result = self._command.list_snapshot(full_name, check=False)
         if result.returncode != 0:
             return None
         for raw_line in result.stdout.split(b"\n"):
@@ -914,20 +713,7 @@ class ZfsAdapter:
         name_prefix = prefix
         if name_prefix is not None and name_prefix.startswith(f"{dataset}@"):
             name_prefix = name_prefix[len(dataset) + 1 :]
-        result = self._run(
-            [
-                "list",
-                "-H",
-                "-p",
-                "-o",
-                "name,guid,creation",
-                "-t",
-                "snapshot",
-                "-d",
-                "1",
-                dataset,
-            ]
-        )
+        result = self._command.list_snapshots(dataset)
         snapshots: list[SnapshotInfo] = []
         for raw_line in result.stdout.split(b"\n"):
             line = raw_line.rstrip(b"\r")
@@ -970,7 +756,7 @@ class ZfsAdapter:
     def holds(self, snapshot: str | SnapshotInfo) -> dict[str, str]:
         """Return ``tag -> timestamp`` holds of one snapshot."""
         _, _, full_name = self._resolve_snapshot(snapshot)
-        result = self._run(["holds", "-H", full_name])
+        result = self._command.holds(full_name)
         return parse_zfs_holds(result.stdout)
 
     def hold(self, snapshot: str | SnapshotInfo, tag: str | None = None) -> None:
@@ -978,7 +764,7 @@ class ZfsAdapter:
         hold_tag = validate_hold_tag(tag or self.hold_tag)
         _, _, full_name = self._resolve_snapshot(snapshot)
         try:
-            self._run(["hold", hold_tag, full_name])
+            self._command.hold(full_name, hold_tag)
         except ZfsCommandError as exc:
             raise ZfsHoldError(
                 f"cannot hold {full_name} with tag {hold_tag!r}: {exc.message}",
@@ -1043,7 +829,7 @@ class ZfsAdapter:
         if hold_tag not in current:
             return
         try:
-            self._run(["release", hold_tag, full_name])
+            self._command.release(full_name, hold_tag)
         except ZfsCommandError as exc:
             raise ZfsError(
                 f"cannot release hold {hold_tag!r} on {full_name}: {exc.message}",
@@ -1096,7 +882,7 @@ class ZfsAdapter:
                 f"{', '.join(sorted(current))}"
             )
         try:
-            self._run(["destroy", full_name])
+            self._command.destroy(full_name)
         except ZfsCommandError as exc:
             raise ZfsError(
                 f"cannot destroy snapshot {full_name}: {exc.message}",
@@ -1140,13 +926,9 @@ class ZfsAdapter:
         self, old_snapshot: str | SnapshotInfo, new_snapshot: str | SnapshotInfo
     ) -> list[ZfsDiffEntry]:
         """Return the parsed file-level diff between two snapshots."""
-        old_dataset, _, old_full = self._resolve_snapshot(old_snapshot)
-        new_dataset, _, new_full = self._resolve_snapshot(new_snapshot)
-        if old_dataset != new_dataset:
-            raise ZfsError(
-                "zfs diff requires both snapshots to belong to the same dataset"
-            )
-        result = self._run(["diff", "-FH", old_full, new_full])
+        _, _, old_full = self._resolve_snapshot(old_snapshot)
+        _, _, new_full = self._resolve_snapshot(new_snapshot)
+        result = self._command.diff(old_full, new_full)
         return parse_zfs_diff(result.stdout)
 
     # -- mount paths ------------------------------------------------------

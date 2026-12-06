@@ -17,7 +17,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from app.snapshot.zfs import CommandResult
+from app.snapshot.zfs_command import CommandResult
 
 _COMMANDS = {
     "version",

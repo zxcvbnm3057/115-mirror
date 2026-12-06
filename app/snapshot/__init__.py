@@ -24,12 +24,8 @@ from app.snapshot.remote import (
     RetentionPlan,
 )
 from app.snapshot.zfs import (
-    CommandResult,
-    CommandRunner,
     SnapshotInfo,
-    SubprocessRunner,
     ZfsAdapter,
-    ZfsCommandError,
     ZfsDiffEntry,
     ZfsDiffParseError,
     ZfsDiffType,
@@ -44,6 +40,7 @@ from app.snapshot.zfs import (
     validate_snapshot_component,
     validate_snapshot_full_name,
 )
+from app.snapshot.zfs_command import CommandResult, CommandRunner, ZfsCommand, ZfsCommandError
 
 __all__ = [
     "CommandResult",
@@ -60,8 +57,8 @@ __all__ = [
     "RemoteSnapshotService",
     "RetentionPlan",
     "SnapshotInfo",
-    "SubprocessRunner",
     "ZfsAdapter",
+    "ZfsCommand",
     "ZfsCommandError",
     "ZfsDiffEntry",
     "ZfsDiffParseError",

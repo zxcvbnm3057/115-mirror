@@ -1,4 +1,4 @@
-# Default settings bundled into the inner image at /config/config.toml.
+# Default settings bundled into the application image at /config/config.toml.
 # Environment variables NASB_* override corresponding settings (see app/config.py).
 
 [paths]

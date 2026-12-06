@@ -1,64 +1,53 @@
 # Edit these site-specific values directly. No .env is required.
 x-nasbackup:
-  uid: &uid "REPLACE_HOST_UID"
-  gid: &gid "REPLACE_HOST_GID"
-  subuid: &subuid "REPLACE_SUBUID_START"
-  subgid: &subgid "REPLACE_SUBGID_START"
   dataset: &dataset tank/photos
   source: &source /mnt/tank/photos
   data: &data /mnt/tank/nasbackup-state
   restore: &restore /mnt/tank/nasbackup-restore
-  openzfs-ref: &openzfs-ref "REPLACE_VERIFIED_40_HEX_COMMIT"
-  kernel-security: &kernel-security "unverified"
 services:
-  dind:
+  nasbackup:
     build:
       context: .
-      dockerfile: Dockerfile.dind
-      args:
-        NASB_DIND_BASE: docker:29-dind-rootless
-        NASB_HOST_UID: *uid
-        NASB_HOST_GID: *gid
-        NASB_SUBUID_START: *subuid
-        NASB_SUBGID_START: *subgid
-    # Required for stock rootless DinD nesting, NOT a host security boundary.
+      # For a trusted vendor build, override NASB_OPENZFS_REPO and
+      # NASB_OPENZFS_REF (full commit SHA) under build.args.
+    # Host-root access is required for ZFS ioctls and snapshot automounts.
+    user: "0:0"
     privileged: true
     userns_mode: host
-    init: true
-    restart: "no"
-    stop_grace_period: 45s
     devices:
       - /dev/zfs:/dev/zfs:rwm
     environment:
-      NASB_ACK_KERNEL_SECURITY: *kernel-security
-      NASB_HOST_UID: *uid
-      NASB_HOST_GID: *gid
-      NASB_OPENZFS_REF: *openzfs-ref
       NASB_ZFS_DATASET: *dataset
-      NASB_SOURCE_DIR: *source
+      NASB_ZFS_MOCK: "false"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        nasbackup --config /config/config.toml zfs check
+        exec nasbackup --config /config/config.toml serve --host 0.0.0.0 --port 8787
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
       - type: bind
         source: *data
-        target: /deploy-input/data
+        target: /config/data
         bind: {create_host_path: false}
       - type: bind
         source: *restore
-        target: /deploy-input/restore
+        target: /restore
         bind: {create_host_path: false}
       - type: bind
         source: *source
         target: *source
         read_only: true
-        bind: {create_host_path: false}
-      - docker-data:/home/rootless/.local/share/docker
+        bind:
+          create_host_path: false
+          # Snapshots are automounted by the host ZFS kernel module's mount helper.
+          # The host dataset mount must be shared to propagate them into the container.
+          propagation: rslave
     healthcheck:
-      test: [CMD-SHELL, "test \"$$(docker inspect -f '{{.State.Health.Status}}' nasbackup 2>/dev/null)\" = healthy"]
-      start_period: 45m
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4)"]
+      start_period: 30s
       interval: 15s
       timeout: 5s
       retries: 4
-
-volumes:
-  docker-data:

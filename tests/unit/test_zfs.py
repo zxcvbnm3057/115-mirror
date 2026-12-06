@@ -13,8 +13,8 @@ from app.errors import ValidationError, ZfsEnvironmentError, ZfsError, ZfsHoldEr
 from app.snapshot import (
     CommandResult,
     SnapshotInfo,
-    SubprocessRunner,
     ZfsAdapter,
+    ZfsCommand,
     ZfsCommandError,
     ZfsDiffParseError,
     ZfsDiffType,
@@ -1166,27 +1166,51 @@ def test_version_info_reports_failure(tmp_path: Path) -> None:
     assert info["returncode"] == 1
 
 
-def test_subprocess_runner_raw_bytes() -> None:
-    runner = SubprocessRunner()
-    result = runner.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hi')"])
+def test_command_subprocess_raw_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    script = tmp_path / "version"
+    script.write_text("import sys; sys.stdout.buffer.write(b'hi\\xff')\n")
+    command = ZfsCommand(binary=sys.executable)
+    result = command.version()
+    assert result.argv == (sys.executable, "version")
     assert result.returncode == 0
-    assert result.stdout == b"hi"
-    failed = runner.run([sys.executable, "-c", "raise SystemExit(3)"])
+    assert result.stdout == b"hi\xff"
+
+    script.write_text("import sys; sys.stderr.buffer.write(b'nope\\n'); raise SystemExit(3)\n")
+    failed = command.version(check=False)
     assert failed.returncode == 3
-
-
-def test_subprocess_runner_timeout() -> None:
-    runner = SubprocessRunner()
     with pytest.raises(ZfsCommandError) as excinfo:
-        runner.run(
-            [sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.05
-        )
+        command.version()
+    assert excinfo.value.returncode == 3
+    assert excinfo.value.stderr == b"nope\n"
+
+
+def test_command_subprocess_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "version").write_text("import time; time.sleep(5)\n")
+    with pytest.raises(ZfsCommandError) as excinfo:
+        ZfsCommand(binary=sys.executable, timeout=0.05).version()
     assert excinfo.value.returncode is None
 
 
-def test_subprocess_runner_missing_binary() -> None:
+def test_command_missing_binary() -> None:
     with pytest.raises(ZfsCommandError):
-        SubprocessRunner().run(["/definitely/not/a/binary"])
+        ZfsCommand(binary="/definitely/not/a/binary").version()
+
+
+def test_direct_commands_reject_invalid_operands_before_running() -> None:
+    runner = FakeRunner()
+    command = ZfsCommand(runner=runner)
+    for target in ("-r", "tank/data", "tank/data@s1,s2", "tank/data@s1%s2", "tank/data#bad@s1"):
+        with pytest.raises(ValidationError):
+            command.destroy(target)
+    with pytest.raises(ValidationError):
+        command.release("tank/data@s1", "-r")
+    with pytest.raises(ValidationError):
+        command.get_property("tank/data", "-r")
+    with pytest.raises(ZfsError, match="same dataset"):
+        command.diff("tank/data@s1", "tank/other@s2")
+    assert runner.calls == []
 
 
 def test_snapshot_info_accepts_full_name() -> None:
