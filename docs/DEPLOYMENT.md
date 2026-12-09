@@ -19,7 +19,7 @@ install -d -m 0700 /mnt/tank/nasbackup-state /mnt/tank/nasbackup-restore
 
 ## 2. 填写 Compose
 
-在 `x-nasbackup` 填写 `dataset`、`source`、`data`、`restore`。`source` 必须等于 ZFS 报告的实际挂载点。默认镜像构建 OpenZFS 2.3.9 用户态工具，现场使用不同的厂商补丁时应核对兼容性，需要时在 `build.args` 指定经验证的源码地址和提交。[docker-compose.yml](../docker-compose.yml)
+在 [docker-compose.yml](../docker-compose.yml) 的 `x-nasbackup` 填写 `dataset`、`source`、`data`、`restore`。`source` 必须等于 ZFS 报告的实际挂载点。镜像从 Debian 13 安装 [zfsutils-linux](https://packages.debian.org/trixie/zfsutils-linux) 用户态二进制包；内核模块由 TrueNAS 宿主提供。
 
 ## 3. 启动、验收和停止
 

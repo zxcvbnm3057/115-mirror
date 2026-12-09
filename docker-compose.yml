@@ -6,10 +6,7 @@ x-nasbackup:
   restore: &restore /mnt/tank/nasbackup-restore
 services:
   nasbackup:
-    build:
-      context: .
-      # For a trusted vendor build, override NASB_OPENZFS_REPO and
-      # NASB_OPENZFS_REF (full commit SHA) under build.args.
+    build: .
     # Host-root access is required for ZFS ioctls and snapshot automounts.
     user: "0:0"
     privileged: true
