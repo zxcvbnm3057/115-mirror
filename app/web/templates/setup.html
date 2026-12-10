@@ -3,11 +3,20 @@
 {% block content %}
 <section class="auth-card">
   <div class="auth-head">
-    <div class="logo">🧭</div>
-    <h1>首次初始化</h1>
-    <p>创建一个且仅一个管理员账户。密码使用 PBKDF2-HMAC-SHA256 加盐哈希保存。</p>
+    <div class="logo" aria-hidden="true">🧭</div>
+    <h1>创建管理员账户</h1>
+    <p>系统仅支持一个管理员账户。设置完成后，即可连接 115 并创建备份任务。</p>
   </div>
-  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  {% if error %}
+    {% set setup_errors = {
+      'passwords do not match': '两次输入的密码不一致。',
+      'password must be at least 8 characters': '密码至少需要 8 个字符。',
+      'password is too long': '密码过长。',
+      'username must be 1-64 printable characters': '用户名须为 1 至 64 个可打印字符。',
+      'a single administrator already exists': '管理员账户已存在。'
+    } %}
+    <div class="flash err" role="alert" data-error="{{ error }}">{{ setup_errors.get(error, error) }}</div>
+  {% endif %}
   <form method="post" action="/setup" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>管理员用户名
@@ -21,6 +30,9 @@
     </label>
     <button class="primary wide" type="submit">创建管理员</button>
   </form>
-  <p class="muted small">管理界面应仅监听受信任的管理网络；建议通过反向代理启用 TLS。</p>
+  <details class="form-help">
+    <summary><span aria-hidden="true">ⓘ</span> 如何安全访问管理台？</summary>
+    <p>只允许受信任的管理网络访问此页面；建议通过反向代理启用 HTTPS。</p>
+  </details>
 </section>
 {% endblock %}

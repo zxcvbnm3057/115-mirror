@@ -43,6 +43,7 @@ from app.config import Cloud115Settings
 from app.errors import (
     ConflictError,
     ObjectLimitError,
+    RateLimitedError,
     RemoteWriteUncertainError,
     TransientUpstreamError,
     UpstreamError,
@@ -286,12 +287,16 @@ class UploadManager:
             raise
         ledger.initiated(request, init)
         if init.status == 2:
-            result = self._verify(
-                request,
-                file_id=init.file_id,
-                pick_code=init.pick_code,
-                ledger=ledger,
-            )
+            try:
+                result = self._verify(
+                    request,
+                    file_id=init.file_id,
+                    pick_code=init.pick_code,
+                    ledger=ledger,
+                )
+            except RateLimitedError as exc:
+                ledger.failed(request, exc, uncertain=True)
+                raise
             result = replace(result, method="instant")
             ledger.verified(request, result)
             return result
@@ -491,12 +496,16 @@ class UploadManager:
                 callback=self._callback_headers(init.callback),
                 traffic_limit_bps=self._traffic_limit_bps(),
             )
+        except RateLimitedError:
+            raise
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             # The PutObject may have completed even though the response was
             # lost. Reconcile through 115 instead of blindly re-uploading.
             try:
                 self._verify(request, file_id=init.file_id, pick_code=init.pick_code)
                 return
+            except RateLimitedError:
+                raise
             except BaseException:
                 raise RemoteWriteUncertainError(
                     "PutObject outcome is unknown; 115 did not show the file yet"
@@ -543,8 +552,9 @@ class UploadManager:
             self._complete(
                 request, oss, init, upload_id, uploaded, progress, notify
             )
-        except (RemoteWriteUncertainError, UploadVerificationError):
-            # Complete may have succeeded; never abort such a session.
+        except (RemoteWriteUncertainError, UploadVerificationError, RateLimitedError):
+            # Preserve a resumable session on throttling; in uncertain cases
+            # Complete may already have succeeded, so do not abort either.
             raise
         except BaseException:
             # A failed Multipart session is safe to abort only when Complete
@@ -597,10 +607,14 @@ class UploadManager:
                 callback=self._callback_headers(init.callback),
                 traffic_limit_bps=self._traffic_limit_bps(),
             )
+        except RateLimitedError:
+            raise
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             try:
                 self._verify(request, file_id=init.file_id, pick_code=init.pick_code)
                 return
+            except RateLimitedError:
+                raise
             except BaseException:
                 raise RemoteWriteUncertainError(
                     "Multipart Complete outcome is unknown; refusing to retry blindly"
@@ -666,6 +680,8 @@ class UploadManager:
         for attempt in range(attempts):
             try:
                 return operation()
+            except RateLimitedError:
+                raise
             except (
                 OssTransientError,
                 TransientUpstreamError,
@@ -697,6 +713,10 @@ class UploadManager:
         for attempt in range(attempts):
             try:
                 entry = self._lookup(request, file_id=file_id)
+            except RateLimitedError as exc:
+                # Verification follows a write that may already have committed.
+                exc.details["write_unverified"] = True
+                raise
             except RemoteNotFoundError as exc:
                 last_error = exc
                 entry = None
@@ -789,6 +809,8 @@ class UploadManager:
                 file_sha1=request.sha1,
                 pick_code=state.pick_code,
             )
+        except RateLimitedError:
+            raise
         except (RemoteNotFoundError, UpstreamError) as exc:
             logger.info("115 upload resume is unavailable (%s); starting fresh", type(exc).__name__)
             return None
@@ -872,6 +894,8 @@ def _progress_adapter(
 
 
 def _uncertain(error: BaseException) -> bool:
+    if isinstance(error, RateLimitedError):
+        return error.details.get("write_unverified") is True
     return isinstance(
         error, (RemoteWriteUncertainError, UploadVerificationError, OssTransientError)
     )

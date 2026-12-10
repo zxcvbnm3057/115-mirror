@@ -1,16 +1,25 @@
 import hashlib
+import threading
+import time
 from dataclasses import replace
+from email.utils import formatdate
 
 import httpx
 import pytest
 
-from app.cloud115.api import UploadInit
+from app.cloud115.api import Open115Client, UploadInit
 from app.cloud115.download import DownloadState, _content_range_start, _sha1_file
+from app.cloud115.errors import OssPermanentError
 from app.cloud115.oss import OssClient, OssCredentials
-from app.cloud115.token import TokenManager, TokenStore
-from app.cloud115.upload import UploadManager, UploadRequest
+from app.cloud115.token import TokenManager, TokenSet, TokenStore
+from app.cloud115.upload import InMemoryUploadLedger, UploadManager, UploadRequest
 from app.config import load_settings
-from app.errors import AuthRequiredError, ValidationError
+from app.errors import (
+    AuthRequiredError,
+    RateLimitedError,
+    UpstreamError,
+    ValidationError,
+)
 from app.utils.streams import BytesPayloadSource
 
 
@@ -185,7 +194,7 @@ def test_business_rate_limit_is_retried(tmp_path):
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
         if len(calls) <= 2:
-            return httpx.Response(200, json={"state": False, "code": 40140117, "message": "访问上限"})
+            return httpx.Response(200, json={"state": False, "code": 123, "message": "访问上限"})
         return httpx.Response(200, json={
             "state": True, "code": 0, "data": {
                 "user_id": 1, "user_name": "u",
@@ -200,12 +209,10 @@ def test_business_rate_limit_is_retried(tmp_path):
         rate_limit_max_delay_seconds=0.05,
         rate_limit_jitter_seconds=0.0,
     )
-    from app.cloud115.token import TokenManager, TokenSet, TokenStore
     TokenStore(settings.cloud115.token_file).save(
         TokenSet("a", "r", 9999999999.0, 1.0, 1.0)
     )
     tm = TokenManager(settings.cloud115)
-    from app.cloud115.api import Open115Client
     client = Open115Client(
         settings.cloud115, tokens=tm,
         http=httpx.Client(transport=httpx.MockTransport(handler)),
@@ -217,3 +224,242 @@ def test_business_rate_limit_is_retried(tmp_path):
         assert client.scheduler.rate_limit_events == 2
     finally:
         client.close()
+
+
+def _seed_token(settings, *, expires_at=9999999999.0):
+    TokenStore(settings.token_file).save(TokenSet("fake-access", "fake-refresh", expires_at, 1.0, 1.0))
+
+
+@pytest.mark.parametrize("source", ["http", "business", "oss"])
+def test_final_rejection_blocks_already_queued_cross_service_request(tmp_path, source):
+    cloud = settings_for(
+        tmp_path, max_retries=5, api_min_interval_seconds=0,
+        rate_limit_max_attempts=1, rate_limit_max_delay_seconds=0.01,
+        rate_limit_jitter_seconds=0,
+    ).cloud115
+    _seed_token(cloud)
+    first = threading.Event()
+    release = threading.Event()
+    calls = []
+    results = {}
+    rejected_at = []
+
+    def handler(request):
+        calls.append((request.url.host, time.monotonic()))
+        if len(calls) > 1:
+            if request.url.host == "oss.example.test":
+                return httpx.Response(200, headers={"etag": "fake-etag"})
+            return httpx.Response(200, json={"state": True, "data": {"user_name": "fake"}})
+        first.set()
+        assert release.wait(2)
+        rejected_at.append(time.monotonic())
+        headers = {"Retry-After": "0.12"}
+        if source == "http":
+            return httpx.Response(429, headers=headers)
+        if source == "business":
+            return httpx.Response(200, headers=headers, json={
+                "state": False, "code": 123,
+                "message": "TOO MANY REQUESTS with fake secret echoed",
+            })
+        return httpx.Response(503, headers=headers, text="<Error><Code>SlowDown</Code></Error>")
+
+    def invoke(name, operation):
+        try:
+            results[name] = operation()
+        except Exception as exc:  # forward the worker outcome to the test thread
+            results[name] = exc
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http, Open115Client(cloud, http=http) as api:
+        creds = OssCredentials("https://oss.example.test", "bucket", "ak", "sk", "sts")
+        with OssClient(cloud, creds, http=http, scheduler=api.scheduler) as oss:
+            def put_object():
+                return oss.put_object("private-object-key", lambda: [b"x"], length=1)
+
+            operations = (put_object, api.user_info) if source == "oss" else (api.user_info, put_object)
+            a = threading.Thread(target=invoke, args=("first", operations[0]))
+            b = threading.Thread(target=invoke, args=("next", operations[1]))
+            a.start()
+            try:
+                assert first.wait(2)
+                b.start()
+                until = time.monotonic() + 2
+                while api.scheduler.stats()["queued_tickets"] < 2 and time.monotonic() < until:
+                    time.sleep(0.001)
+                assert api.scheduler.stats()["queued_tickets"] == 2
+            finally:
+                release.set()
+                a.join(2)
+                if b.ident is not None:
+                    b.join(2)
+            assert not a.is_alive() and not b.is_alive()
+            assert isinstance(results["first"], RateLimitedError)
+            error = results["first"]
+            assert error.retry_after >= 0.119
+            assert error.upstream_code == {"http": 429, "business": 123, "oss": "SlowDown"}[source]
+            assert error.details["endpoint"] == ("OSS:PutObject" if source == "oss" else "/open/user/info")
+            assert "fake secret" not in str(error)
+            assert not isinstance(results["next"], Exception)
+            assert len(calls) == 2
+            assert calls[1][1] - rejected_at[0] >= 0.119
+            assert api.scheduler.rate_limit_events == 1
+            assert api.scheduler.retry_events == 0
+
+
+@pytest.mark.parametrize("response_status", [429, 500, "timeout", "stale_rejected", "needs_refresh"])
+def test_dashboard_mode_skips_retries_and_refresh_and_caps_timeouts(tmp_path, response_status):
+    cloud = settings_for(tmp_path, max_retries=4, rate_limit_max_attempts=5).cloud115
+    _seed_token(cloud, expires_at=1 if response_status == "needs_refresh" else 9999999999.0)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert set(request.extensions["timeout"].values()) == {5.0}
+        if response_status == 429:
+            # Date form exceeds the configured local cap and must survive it.
+            retry_after = formatdate(time.time() + 120, usegmt=True)
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        if response_status == "timeout":
+            raise httpx.ReadTimeout("fake timeout", request=request)
+        if response_status == "stale_rejected":
+            return httpx.Response(200, json={"state": False, "code": 40140126})
+        return httpx.Response(500)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler), timeout=60) as http,
+        TokenManager(cloud, http=http) as tokens,
+        Open115Client(cloud, tokens=tokens, http=http) as api,
+    ):
+        with api.scheduler.fail_fast_on_cooldown(), pytest.raises(UpstreamError):
+            api.user_info()
+        assert calls == ([] if response_status == "needs_refresh" else ["/open/user/info"])
+        assert api.scheduler.retry_events == 0
+        if response_status == 429:
+            assert api.scheduler.cooldown_remaining() > 118
+            with api.scheduler.fail_fast_on_cooldown(), pytest.raises(RateLimitedError):
+                api.user_info()
+            assert calls == ["/open/user/info"]
+
+
+def test_non_throttle_business_and_oss_errors_do_not_open_cooldown(tmp_path):
+    cloud = settings_for(tmp_path, max_retries=4).cloud115
+    _seed_token(cloud)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "oss.example.test":
+            return httpx.Response(403, text="<Error><Code>AccessDenied</Code></Error>")
+        return httpx.Response(200, json={"state": False, "code": 123, "message": "Too many files"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http, Open115Client(cloud, http=http) as api:
+        with pytest.raises(UpstreamError, match="Too many files") as raised:
+            api.user_info()
+        assert not isinstance(raised.value, RateLimitedError)
+        creds = OssCredentials("https://oss.example.test", "bucket", "ak", "sk", "sts")
+        with (
+            OssClient(cloud, creds, http=http, scheduler=api.scheduler) as oss,
+            pytest.raises(OssPermanentError, match="AccessDenied"),
+        ):
+            oss.put_object("private-object-key", lambda: [b"x"], length=1)
+        assert len(calls) == 2
+        assert api.scheduler.stats()["rate_limit_events"] == 0
+
+
+def test_passport_retry_after_survives_a_new_refresh_call(tmp_path):
+    cloud = settings_for(tmp_path, max_retries=4).cloud115
+    _seed_token(cloud, expires_at=1)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429, headers={"Retry-After": "90"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        TokenManager(cloud, http=http) as tokens,
+        Open115Client(cloud, tokens=tokens, http=http) as api,
+    ):
+        with pytest.raises(RateLimitedError) as raised:
+            api.user_info()
+        assert raised.value.retry_after == 90
+        assert api.scheduler.cooldown_remaining() > 89
+        with pytest.raises(RateLimitedError):
+            tokens.refresh(force=True)
+        assert calls == ["/open/refreshToken"]
+
+
+@pytest.mark.parametrize("endpoint", ["api", "passport"])
+def test_documented_refresh_throttle_cools_for_at_least_sixty_seconds(tmp_path, endpoint):
+    cloud = settings_for(tmp_path, rate_limit_max_attempts=1, rate_limit_max_delay_seconds=1).cloud115
+    _seed_token(cloud, expires_at=1 if endpoint == "passport" else 9999999999.0)
+
+    def handler(_request):
+        return httpx.Response(200, json={"state": False, "code": 40140117})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        TokenManager(cloud, http=http) as tokens,
+        Open115Client(cloud, tokens=tokens, http=http) as api,
+    ):
+        with pytest.raises(RateLimitedError) as raised:
+            api.user_info()
+        assert api.scheduler.cooldown_remaining() > 59
+    assert raised.value.upstream_code == 40140117
+    assert raised.value.retry_after == 60
+
+
+def test_upload_generic_retry_does_not_repeat_rate_limited_operation(tmp_path):
+    cloud = settings_for(tmp_path, max_retries=4).cloud115
+    times_called = 0
+
+    def operation():
+        nonlocal times_called
+        times_called += 1
+        raise RateLimitedError(retry_after=50)
+
+    with UploadManager(FakeUploadClient(cloud), settings=cloud) as manager, pytest.raises(RateLimitedError):
+        manager._oss_retry(operation)
+    assert times_called == 1
+
+
+def test_verification_rate_limit_keeps_instant_upload_uncertain(tmp_path):
+    cloud = settings_for(tmp_path, upload_visibility_attempts=4).cloud115
+    calls = []
+
+    class InstantClient(FakeUploadClient):
+        def upload_init(self, **kwargs):
+            return UploadInit(2, 0, "fake-pick", "U_1_0", "", "", "", None, "", "", "fake-id")
+
+        def folder_info(self, file_id):
+            calls.append(file_id)
+            raise RateLimitedError(retry_after=120)
+
+    payload = b"fake"
+    request = UploadRequest("file", "0", BytesPayloadSource(payload), hashlib.sha1(payload).hexdigest())
+    ledger = InMemoryUploadLedger()
+    with UploadManager(InstantClient(cloud), settings=cloud) as manager, pytest.raises(RateLimitedError):
+        manager.upload(request, ledger=ledger)
+    assert calls == ["fake-id"]
+    assert ledger.uncertain
+    assert ledger.result is None
+
+
+def test_folder_create_rejection_does_not_trigger_reconciliation(tmp_path):
+    cloud = settings_for(tmp_path, rate_limit_max_attempts=1).cloud115
+    _seed_token(cloud)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"state": True, "data": [], "count": 0})
+        assert request.url.path == "/open/folder/add"
+        return httpx.Response(429, headers={"Retry-After": "90"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        Open115Client(cloud, http=http) as api,
+        pytest.raises(RateLimitedError),
+    ):
+        api.ensure_folder("0", "fake-folder")
+    assert calls == ["/open/ufile/files", "/open/folder/add"]

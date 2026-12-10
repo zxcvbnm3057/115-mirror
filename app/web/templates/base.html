@@ -8,35 +8,31 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/">🛡️ NAS 115 <span>Backup</span></a>
+  <a class="brand" href="/"><span aria-hidden="true">🛡️</span> NAS 115 <span>备份</span></a>
   {% if session %}
-  <nav class="nav">
-    <a href="/" class="{% if nav_path == '/' %}active{% endif %}">Dashboard</a>
-    <a href="/tasks" class="{% if nav_path.startswith('/tasks') %}active{% endif %}">备份任务</a>
-    <a href="/running" class="{% if nav_path.startswith('/running') %}active{% endif %}">运行状态</a>
-    <a href="/snapshots" class="{% if nav_path.startswith('/snapshots') %}active{% endif %}">快照</a>
-    <a href="/restore" class="{% if nav_path.startswith('/restore') %}active{% endif %}">恢复</a>
-    <a href="/storage" class="{% if nav_path.startswith('/storage') %}active{% endif %}">存储</a>
-    <a href="/settings" class="{% if nav_path.startswith('/settings') %}active{% endif %}">设置</a>
-    <a href="/audit" class="{% if nav_path.startswith('/audit') %}active{% endif %}">审计</a>
-    <a href="/alerts" class="{% if nav_path.startswith('/alerts') %}active{% endif %}">告警</a>
+  <nav class="nav" aria-label="主导航">
+    {% for endpoint, label in [('/', '备份总览'), ('/tasks', '备份任务'), ('/running', '运行状态'), ('/snapshots', '快照与保留'), ('/restore', '恢复'), ('/storage', '存储'), ('/settings', '设置'), ('/audit', '审计'), ('/alerts', '告警')] %}
+    {% set exact = nav_path == endpoint %}
+    {% set current = exact or nav_path.startswith(endpoint ~ '/') %}
+    <a href="{{ endpoint }}"{% if current %} class="active" aria-current="{{ 'page' if exact else 'location' }}"{% endif %}>{{ label }}</a>
+    {% endfor %}
   </nav>
   <div class="userbox">
     <span class="user">{{ session.username }}</span>
     <form method="post" action="/logout" class="inline">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="linkbtn" type="submit">退出</button>
+      <button class="linkbtn" type="submit">退出登录</button>
     </form>
   </div>
   {% endif %}
 </header>
 <main class="page">
-  {% if flash_message %}<div class="flash ok">{{ flash_message }}</div>{% endif %}
-  {% if flash_error %}<div class="flash err">{{ flash_error }}</div>{% endif %}
+  {% if flash_message %}<div class="flash ok" role="status">{{ flash_message }}</div>{% endif %}
+  {% if flash_error %}<div class="flash err" role="alert">{{ flash_error }}</div>{% endif %}
   {% block content %}{% endblock %}
 </main>
 <footer class="footer">
-  <span>NAS 115 Backup Console v{{ app_version }}</span>
+  <span>NAS 115 备份管理台 v{{ app_version }}</span>
   <span>单管理员 · 本地优先 · 115 只保存加密对象</span>
 </footer>
 <script src="/static/app.js" defer></script>

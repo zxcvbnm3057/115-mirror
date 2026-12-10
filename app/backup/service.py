@@ -33,22 +33,30 @@ class ExecutableBackupEngine:
         self._check_source_binding(self.context.effective_settings().zfs, record.dataset)
         event = threading.Event()
         pause = threading.Event()
+        def operation(job_id: str) -> dict[str, Any]:
+            try:
+                return self._run(record.repo_id, job_id, event, pause)
+            finally:
+                self._clear_controls(record.repo_id, event)
+
         with self._lock:
+            if record.repo_id in self._cancel:
+                raise BlockedError("a backup is already queued or running")
             self._cancel[record.repo_id] = event
             self._pause[record.repo_id] = pause
+            try:
+                return self.context.submit(
+                    record.repo_id, "backup", operation, message="backup requested"
+                )
+            except BaseException:
+                self._clear_controls(record.repo_id, event)
+                raise
 
-        def operation(job_id: str) -> dict[str, Any]:
-            return self._run(record.repo_id, job_id)
-
-        try:
-            return self.context.submit(
-                record.repo_id, "backup", operation, message="backup requested"
-            )
-        except BaseException:
-            with self._lock:
-                self._cancel.pop(record.repo_id, None)
-                self._pause.pop(record.repo_id, None)
-            raise
+    def _clear_controls(self, repo_id: str, event: threading.Event) -> None:
+        with self._lock:
+            if self._cancel.get(repo_id) is event:
+                self._cancel.pop(repo_id, None)
+                self._pause.pop(repo_id, None)
 
     def pause(self, repo_id: str) -> None:
         with self._lock:
@@ -76,7 +84,10 @@ class ExecutableBackupEngine:
         if settings.mount_root is not None and settings.dataset != dataset:
             raise BlockedError("the explicit ZFS mount root belongs to the configured dataset only")
 
-    def _run(self, repo_id: str, job_id: str) -> dict[str, Any]:
+    def _run(
+        self, repo_id: str, job_id: str,
+        cancel_event: threading.Event, pause_event: threading.Event,
+    ) -> dict[str, Any]:
         ctx = self.context
         record = ctx.registry.get(repo_id)
         repo_key = ctx.runtime.dataset_key(record.dataset)
@@ -94,11 +105,6 @@ class ExecutableBackupEngine:
                 repo_id=repo_id,
                 root_id=record.remote_root_id,
             )
-        with self._lock:
-            cancel_event = self._cancel.get(repo_id) or threading.Event()
-            pause_event = self._pause.get(repo_id) or threading.Event()
-            self._cancel[repo_id] = cancel_event
-            self._pause[repo_id] = pause_event
         zfs = ZfsAdapter(replace(effective.zfs, dataset=record.dataset))
 
         def progress(phase: str, done: int, total: int, message: str) -> None:
@@ -155,7 +161,3 @@ class ExecutableBackupEngine:
                     error=getattr(exc, "message", str(exc)),
                 )
             raise
-        finally:
-            with self._lock:
-                self._cancel.pop(repo_id, None)
-                self._pause.pop(repo_id, None)

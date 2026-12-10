@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
+from app.errors import RateLimitedError
 from app.web.app import create_app
 from app.web.registry import RepositoryRegistry
 from tests.support import FakeContentReader, InMemoryObjectStorage, seed_repo
@@ -25,13 +29,75 @@ def settings_for(tmp_path, *, zfs=False):
         secret_dir=tmp_path / "data" / "secrets",
     )
     zfs_settings = replace(base.zfs, mock=True, dataset="tank/web") if zfs else base.zfs
-    return replace(base, paths=paths, zfs=zfs_settings)
+    cloud = replace(
+        base.cloud115,
+        api_base="http://127.0.0.1:1",
+        passport_base="http://127.0.0.1:1",
+        token_file=paths.secret_dir / "test-115-tokens.json",
+    )
+    return replace(base, paths=paths, zfs=zfs_settings, cloud115=cloud)
 
 
 def extract_csrf(text: str) -> str:
     match = re.search(r'name="csrf_token" value="([^"]+)"', text)
     assert match, "csrf token missing"
     return match.group(1)
+
+
+def test_pages_remain_responsive_during_blocked_quota_refresh(tmp_path, monkeypatch):
+    from app.web.services import AppContext
+
+    started = threading.Event()
+    release = threading.Event()
+    called = []
+
+    def blocked_quota(ctx):
+        called.append(threading.current_thread().name)
+        started.set()
+        assert release.wait(10)
+        raise RateLimitedError("simulated provider cooldown")
+
+    monkeypatch.setattr(AppContext, "_fetch_quota", blocked_quota)
+    app = create_app(settings=settings_for(tmp_path), storage_override=InMemoryObjectStorage())
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert started.wait(3)
+            setup_admin(client)
+
+            def read_pages():
+                for path in ("/", "/storage", "/tasks", "/api/running", "/healthz", "/api/cloud-status"):
+                    assert client.get(path).status_code == 200, path
+
+            pool.submit(read_pages).result(timeout=3)
+            assert called == ["nasb-quota"]
+        finally:
+            release.set()
+
+
+def test_quota_cache_keeps_last_good_value_without_polling_on_read():
+    from app.web.quota import QuotaMonitor
+
+    value = SimpleNamespace(total_bytes=10, used_bytes=2, remain_bytes=8)
+    attempts = iter((value, RateLimitedError("blocked")))
+
+    def fetch():
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monitor = QuotaMonitor(fetch)
+    assert monitor.snapshot().state == "pending"
+    monitor.refresh_once()
+    first = monitor.snapshot()
+    assert first.value is value and first.state == "ready"
+    monitor.refresh_once()
+    for _ in range(3):
+        state = monitor.snapshot()
+        assert state.state == "rate_limited"
+        assert state.value is value and state.updated_at == first.updated_at
+    monitor.invalidate()
+    assert monitor.snapshot().value is None
 
 
 def setup_admin(client: TestClient, username="admin", password="password123"):

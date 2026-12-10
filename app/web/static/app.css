@@ -108,6 +108,12 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56,189,248,.14); }
 label.check { flex-direction: row; align-items: center; gap: 8px; }
 label.check input { width: auto; }
+.form-field { min-width: 0; }
+.field-help { color: var(--muted); font-size: .8rem; margin: 4px 0 0; }
+.form-help { color: var(--muted); font-size: .86rem; margin: 0 0 12px; }
+.form-help summary { color: var(--accent); cursor: pointer; padding: 5px 0; }
+.form-help summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.form-help p { margin: 6px 0 0; }
 .auth-card { max-width: 440px; margin: 8vh auto 0; background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 28px; }
 .auth-head { text-align: center; margin-bottom: 18px; }
 .auth-head .logo { font-size: 2rem; }

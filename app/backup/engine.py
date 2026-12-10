@@ -456,7 +456,7 @@ class BackupExecutor:
                     error_message=message[:2000],
                 )
             self._stop_uploader()
-            if not publish_started:
+            if not publish_started and not rate_limited:
                 self._delete_uploaded_objects()
             if (
                 snapshot is not None

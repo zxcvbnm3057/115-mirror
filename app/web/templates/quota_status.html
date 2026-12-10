@@ -1,0 +1,19 @@
+{% set capacity = quota_state | default(none) %}
+{% set state = capacity.state | default('pending') %}
+{% set checked = capacity.checked_at | default(none) %}
+{% set updated = capacity.updated_at | default(none) %}
+<p class="muted small quota-status">
+  {% if state == 'rate_limited' %}
+    115 容量查询受限流影响，稍后将重试。{% if quota %}当前显示上次成功获取的数据。{% else %}暂无容量缓存。{% endif %}
+  {% elif state == 'busy' %}
+    115 服务暂时繁忙，容量查询稍后重试。{% if quota %}当前显示缓存数据。{% endif %}
+  {% elif state == 'unavailable' %}
+    暂时无法获取 115 账号容量。{% if quota %}当前显示上次成功获取的数据。{% else %}可在<a href="/settings">设置</a>中检查 115 授权。{% endif %}
+  {% elif not quota %}
+    115 账号容量从未刷新，暂无容量数据。{% if capacity is none %}可在<a href="/settings">设置</a>中检查 115 授权。{% endif %}
+  {% else %}
+    当前显示缓存中的 115 账号容量。
+  {% endif %}
+  {% if updated is not none %}<br>缓存更新时间：{{ updated | dtformat(ns=False) }}{% endif %}
+  {% if checked is not none and checked != updated %}<br>最近检查时间：{{ checked | dtformat(ns=False) }}{% endif %}
+</p>

@@ -45,6 +45,7 @@ from app.errors import (
     ConflictError,
     IntegrityError,
     NotFoundError,
+    RateLimitedError,
     RemoteWriteUncertainError,
     ValidationError,
 )
@@ -909,6 +910,11 @@ class RemoteSnapshotService:
                 encoded,
                 expected_sha1=sha1,
             )
+        except RateLimitedError:
+            # Upload or its verification may already have succeeded. Preserve
+            # the commit intent and defer reconciliation until after cooldown.
+            self.ledger.update_commit(commit_id, publish_state=PublishState.UNCERTAIN)
+            raise
         except Exception as exc:  # noqa: BLE001 - reconcile unknown writes
             reconciled = self._reconcile_catalog_upload(name=name, expected_sha1=sha1)
             if reconciled is None:
@@ -962,6 +968,8 @@ class RemoteSnapshotService:
                         expected_size=entry.size or None,
                         expected_sha1=expected_sha1 if entry.sha1 else None,
                     )
+                except RateLimitedError:
+                    raise
                 except Exception:  # noqa: BLE001 - object may still be inconsistent
                     continue
                 actual = hashlib.sha1(blob, usedforsecurity=False).hexdigest().upper()
@@ -1987,7 +1995,13 @@ class RemoteSnapshotService:
         info = self.storage.get_info(file_id)
         if info.file_id != file_id or info.parent_id != parent_id or info.name != expected_name or info.is_folder:
             raise BlockedError("GC candidate is not the expected file in its repository parent")
-        if not matches or (
+        if not matches:
+            # Lookup still sees the expected object, but the listing is likely
+            # lagging. Wait without issuing any write or confirming deletion.
+            if not info.matches(size=identity.size, sha1=identity.sha1):
+                raise BlockedError("GC target no longer matches its recorded size/SHA1")
+            return DeletionVerdict.UNKNOWN
+        if (
             matches[0].parent_id != parent_id or matches[0].is_folder
             or matches[0].name != expected_name
             or not matches[0].matches(size=info.size, sha1=info.sha1)
@@ -2010,7 +2024,7 @@ class RemoteSnapshotService:
                 )
                 return GcState.DELETED
             if verdict == DeletionVerdict.UNKNOWN:
-                return self._retry_or_block(candidate, now=now)
+                return self._defer_gc_check(candidate, now=now)
             try:
                 accepted = self.storage.delete_files(
                     candidate.remote_parent_id, [candidate.remote_file_id]
@@ -2026,7 +2040,7 @@ class RemoteSnapshotService:
                 )
                 return GcState.WAIT_DELETE_CONFIRMATION
             if not accepted:
-                return self._retry_or_block(candidate, now=now)
+                return self._defer_gc_check(candidate, now=now)
             self._fault("gc_after_delete_request")
             self._update_gc(
                 candidate,
@@ -2051,6 +2065,15 @@ class RemoteSnapshotService:
                 return self._retry_or_block(candidate, now=now)
             return self._retry_or_block(candidate, now=now)
         return GcState.WAITING_WINDOW
+
+    def _defer_gc_check(self, candidate: GcCandidate, *, now: int) -> str:
+        self._update_gc(
+            candidate,
+            state=GcState.CHECKING,
+            next_attempt_ns=now + int(self.retention.delete_confirm_interval_seconds * 1e9),
+            last_error="waiting for consistent remote object identity",
+        )
+        return GcState.CHECKING
 
     def _retry_or_block(self, candidate: GcCandidate, *, now: int) -> str:
         attempts = int(candidate.attempts) + 1

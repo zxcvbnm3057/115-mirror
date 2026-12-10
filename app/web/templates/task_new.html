@@ -1,39 +1,74 @@
 {% extends "base.html" %}
-{% block title %}新建任务 · NAS 115 Backup{% endblock %}
+{% block title %}新建备份任务 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>新建备份任务</h1><p class="muted">每个任务绑定一个 ZFS Dataset 和一个独立仓库；创建后源与目标不可更改。</p></div><a class="button" href="/tasks">返回</a></div>
+<div class="page-head"><div><h1>新建备份任务</h1><p class="muted">将一个 ZFS 数据集备份到独立的 115 仓库。创建后不能更改备份来源或目标文件夹。</p></div><a class="button" href="/tasks">返回任务列表</a></div>
 {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
 {% if zfs_problem %}<div class="flash warn">ZFS 检查：{{ zfs_problem }}</div>{% endif %}
 <section class="panel narrow">
+<h2>备份来源、目标与计划</h2>
+<details class="form-help">
+  <summary><span aria-hidden="true">ⓘ</span> 创建任务前需要准备什么？</summary>
+  <p>请先在<a href="/settings">设置</a>中授权 115，并为数据集保存加密密钥。创建任务时，系统会核对源数据集的唯一标识（GUID）和目标文件夹，并在目标文件夹中创建仓库所需的目录。同名重建的数据集不是原来的备份来源。</p>
+</details>
 <form method="post" action="/tasks/new" class="stack">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <div class="grid2">
-    <label>任务名称<input name="name" value="{{ form.name or '' }}" placeholder="例如 tank-photos"></label>
-    <label>源 Dataset *<input name="dataset" value="{{ form.dataset or '' }}" placeholder="tank/data" required></label>
+    <div class="form-field">
+      <label>任务名称<input name="name" value="{{ form.name or '' }}" placeholder="例如：照片备份" aria-describedby="new-task-name-help"></label>
+      <p class="field-help" id="new-task-name-help">留空时使用数据集名称的最后一段。</p>
+    </div>
+    <div class="form-field">
+      <label>源 ZFS 数据集（必填）<input name="dataset" value="{{ form.dataset or '' }}" placeholder="tank/data" aria-describedby="new-task-dataset-help" required></label>
+      <p class="field-help" id="new-task-dataset-help">填写 ZFS 数据集名称，不是文件系统挂载路径。</p>
+    </div>
   </div>
-  <label>源子目录（相对 Dataset 根；留空表示整个 Dataset）<input name="source_subdir" value="{{ form.source_subdir or '' }}" placeholder="photos/2026"></label>
-  <div class="grid2">
-    <label>115 仓库根目录 ID *<input name="remote_root_id" value="{{ form.remote_root_id or '' }}" placeholder="数字文件夹 ID" required></label>
-    <label>远端保留上限（空 = 保留全部）<input name="max_remote_snapshots" type="number" min="1" value="{{ form.max_remote_snapshots or '' }}"></label>
-  </div>
-  <div class="grid2">
-    <label>cron 计划（UTC 或固定偏移）<input name="schedule_cron" value="{{ form.schedule_cron or '' }}" placeholder="0 3 * * *"></label>
-    <label>UTC 偏移（分钟，+480 = 北京时间）<input name="schedule_utc_offset_minutes" type="number" value="{{ form.schedule_utc_offset_minutes if form.schedule_utc_offset_minutes is defined else 0 }}"></label>
-  </div>
-  <div class="grid2">
-    <label>全量 Hash 校验周期（天）<input name="full_hash_interval_days" type="number" min="0" value="{{ form.full_hash_interval_days if form.full_hash_interval_days is defined else 30 }}"></label>
-    <label>并发数<input name="concurrency" type="number" min="1" value="{{ form.concurrency if form.concurrency is defined else 1 }}"></label>
+  <div class="form-field">
+    <label>备份子目录<input name="source_subdir" value="{{ form.source_subdir or '' }}" placeholder="photos/2026" aria-describedby="new-task-subdir-help"></label>
+    <p class="field-help" id="new-task-subdir-help">填写相对于数据集根目录的路径；留空则备份整个数据集。</p>
   </div>
   <div class="grid2">
-    <label class="check"><input type="checkbox" name="split_enabled" value="yes" {% if form.split_enabled == 'yes' %}checked{% endif %}> 启用大文件打散</label>
+    <div class="form-field">
+      <label>115 仓库文件夹 ID（必填）<input name="remote_root_id" value="{{ form.remote_root_id or '' }}" placeholder="数字文件夹 ID" aria-describedby="new-task-remote-help" required></label>
+      <p class="field-help" id="new-task-remote-help">填写此仓库专用文件夹的 ID，不是文件夹名称或分享链接。</p>
+    </div>
+    <div class="form-field">
+      <label>远端恢复点上限（个）<input name="max_remote_snapshots" type="number" min="1" value="{{ form.max_remote_snapshots or '' }}" aria-describedby="new-task-retention-help"></label>
+      <p class="field-help" id="new-task-retention-help">留空则保留全部。超出上限时，系统从最早的恢复点开始合并。</p>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="form-field">
+      <label>定时备份计划（Cron）<input name="schedule_cron" value="{{ form.schedule_cron or '' }}" placeholder="0 3 * * *" aria-describedby="new-task-cron-help"></label>
+      <p class="field-help" id="new-task-cron-help"><code>0 3 * * *</code> 表示每天 03:00；留空则只手动备份。</p>
+    </div>
+    <div class="form-field">
+      <label>计划时区的 UTC 偏移（分钟）<input name="schedule_utc_offset_minutes" type="number" value="{{ form.schedule_utc_offset_minutes if form.schedule_utc_offset_minutes is defined else 0 }}" aria-describedby="new-task-offset-help"></label>
+      <p class="field-help" id="new-task-offset-help">0 表示 UTC，480 表示北京时间（UTC+08:00）。使用固定偏移，不随夏令时调整。</p>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="form-field">
+      <label>全量哈希校验周期（天）<input name="full_hash_interval_days" type="number" min="0" value="{{ form.full_hash_interval_days if form.full_hash_interval_days is defined else 30 }}" aria-describedby="new-task-hash-help"></label>
+      <p class="field-help" id="new-task-hash-help">填写 0 表示每次备份都做全量扫描和校验。</p>
+    </div>
+    <label>备份并发数<input name="concurrency" type="number" min="1" value="{{ form.concurrency if form.concurrency is defined else 1 }}"></label>
+  </div>
+  <h3>文件分块与合包</h3>
+  <div class="grid2">
+    <label class="check"><input type="checkbox" name="split_enabled" value="yes" {% if form.split_enabled == 'yes' %}checked{% endif %}> 启用大文件分块</label>
     <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes" {% if form.pack_small_files_enabled == 'yes' %}checked{% endif %}> 启用小文件合包</label>
   </div>
   <div class="grid2">
-    <label>逻辑块上限（字节，0=默认）<input type="number" name="logical_block_max_bytes" min="0" value="{{ form.logical_block_max_bytes or 0 }}"></label>
-    <label>小文件上限（密文字节，0=默认）<input type="number" name="small_file_max_bytes" min="0" value="{{ form.small_file_max_bytes or 0 }}"></label>
+    <div class="form-field">
+      <label>逻辑块大小上限（字节）<input type="number" name="logical_block_max_bytes" min="0" value="{{ form.logical_block_max_bytes or 0 }}" aria-describedby="new-task-block-help"></label>
+      <p class="field-help" id="new-task-block-help">影响分块或合包时单个块的大小；0 表示使用系统默认值。</p>
+    </div>
+    <div class="form-field">
+      <label>合包的小文件大小上限（密文字节）<input type="number" name="small_file_max_bytes" min="0" value="{{ form.small_file_max_bytes or 0 }}" aria-describedby="new-task-pack-help"></label>
+      <p class="field-help" id="new-task-pack-help">仅小于或等于上限的小文件参与合包；0 表示使用系统默认值。</p>
+    </div>
   </div>
   <label>备注<textarea name="notes" rows="2">{{ form.notes or '' }}</textarea></label>
-  <p class="muted small">系统会读取 Dataset GUID、验证 115 根目录身份，并创建 objects/manifests/catalogs/database-backups 目录。同名重建的 Dataset 视为不同来源。</p>
   <button class="primary" type="submit">创建任务与仓库</button>
 </form>
 </section>

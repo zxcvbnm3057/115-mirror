@@ -1,42 +1,57 @@
 {% extends "base.html" %}
+{% import "ui_labels.html" as ui %}
 {% block title %}恢复 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>恢复浏览</h1><p class="muted">浏览、搜索历史版本；支持单文件流式解密下载。</p></div></div>
+<div class="page-head"><div><h1>浏览与恢复备份</h1><p class="muted">按恢复点浏览或搜索历史文件。可以下载单个文件，也可以把目录或整个快照恢复到 NAS。</p></div></div>
 <form method="get" action="/restore" class="panel inline-form">
-  <label>仓库<select name="repo" data-autosubmit="1">
-    <option value="">— 选择 —</option>
+  <label>备份仓库<select name="repo" data-autosubmit="1">
+    <option value="">— 请选择备份仓库 —</option>
     {% for r in repos %}<option value="{{ r.repo_id }}" {% if r.repo_id == repo %}selected{% endif %}>{{ r.name }}</option>{% endfor %}
   </select></label>
   {% if repo %}
-  <label>快照<select name="snapshot">
-    {% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == snapshot %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }} · {{ s.snapshot_type }}</option>{% endfor %}
+  <label>要恢复的快照<select name="snapshot">
+    {% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == snapshot %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }} · {{ ui.label(s.snapshot_type, ui.sources) }}</option>{% endfor %}
   </select></label>
-  <label>目录<input name="path" value="{{ path }}" placeholder="/目录"></label>
-  <label>搜索<input name="q" value="{{ query }}" placeholder="文件名"></label>
-  <button class="button" type="submit">打开</button>
+  <label>快照内目录<input name="path" value="{{ path }}" placeholder="/目录"></label>
+  <label>搜索文件名<input name="q" value="{{ query }}" placeholder="文件名片段"></label>
+  <button class="button" type="submit">浏览或搜索</button>
+  {% else %}
+  <noscript><button class="button" type="submit">打开所选仓库</button></noscript>
   {% endif %}
 </form>
-{% if not restore_available %}<div class="flash warn">当前构建未配置解密器：可浏览元数据、比较与查看历史版本，但浏览器明文下载不可用。</div>{% endif %}
+{% if not restore_available %}<div class="flash warn">当前未配置解密组件。仍可浏览文件信息、比较快照或查看历史版本，但不能从浏览器下载明文文件。</div>{% endif %}
 {% if repo %}
 <section class="panel">
-  <h2>恢复执行</h2>
+  <h2>将快照恢复到 NAS</h2>
+  <details class="form-help">
+    <summary><span aria-hidden="true">ⓘ</span> 恢复会写入哪里？怎样处理同名文件？</summary>
+    <p>请使用此恢复任务独占的目标目录。未选中“覆盖”时，遇到已有的同名条目会跳过并报告。若只需要一个文件，可在下方列表直接下载。</p>
+  </details>
   <form method="post" action="/restore/run" class="stack compact" data-confirm="恢复会写入目标目录，确定继续？">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="repo" value="{{ repo }}">
     <input type="hidden" name="snapshot" value="{{ snapshot }}">
     <div class="grid2">
-      <label>恢复目标绝对路径（须位于 {{ restore_root }} 下）<input name="target" placeholder="{{ restore_root }}/dataset" required></label>
-      <label>子树路径前缀<input name="path" value="{{ path }}"></label>
+      <div class="form-field">
+        <label>NAS 恢复目标（绝对路径）<input name="target" placeholder="{{ restore_root }}/dataset" aria-describedby="restore-target-help" required></label>
+        <p class="field-help" id="restore-target-help">必须是 <code>{{ restore_root }}</code> 下的子目录，不能使用恢复根目录本身。</p>
+      </div>
+      <div class="form-field">
+        <label>要恢复的快照内路径<input name="path" value="{{ path }}" aria-describedby="restore-path-help"></label>
+        <p class="field-help" id="restore-path-help">填写 <code>/</code> 或留空恢复整个快照；也可以填写要恢复的路径。</p>
+      </div>
     </div>
     <div class="grid2">
-      <label class="check"><input type="checkbox" name="overwrite" value="yes"> 覆盖已存在目标</label>
-      <label class="check"><input type="checkbox" name="apply_owner" value="yes"> 恢复数值 UID/GID</label>
-      <label class="check"><input type="checkbox" name="root_mode" value="yes"> 恢复为 root:root / 0755（清除 ACL）</label>
+      <label class="check"><input type="checkbox" name="overwrite" value="yes"> 覆盖目标中的同名条目</label>
+      <label class="check"><input type="checkbox" name="apply_owner" value="yes"> 恢复原所有者和组（数值 UID/GID）</label>
+      <div class="form-field">
+        <label class="check"><input type="checkbox" name="root_mode" value="yes" aria-describedby="restore-root-mode-help"> 改用 root 所有者和组</label>
+        <p class="field-help" id="restore-root-mode-help">使用 <code>root:root</code> 和 <code>0755</code> 权限，不保留原所有者或 ACL。</p>
+      </div>
     </div>
     <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认执行恢复</label>
     <button class="primary" type="submit">开始恢复</button>
   </form>
-  <p class="muted small">恢复目标应由恢复任务独占；不覆盖时冲突条目跳过并报告。目录/整份恢复与浏览器单文件下载共用同一执行器。</p>
   {% if restore_job %}
   <div class="button-row">
     <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ repo }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停恢复</button></form>
@@ -46,27 +61,29 @@
   {% endif %}
 </section>
 <section class="panel">
+  <h2>快照文件</h2>
   <div class="table-wrap"><table>
-    <thead><tr><th>路径</th><th>类型</th><th>内容 ID</th><th>mtime</th><th>权限</th><th></th></tr></thead>
+    <thead><tr><th>路径</th><th>类型</th><th>内容 ID</th><th>修改时间</th><th>权限</th><th>操作</th></tr></thead>
     <tbody>
     {% for entry in entries %}
       <tr>
-        <td>{{ entry.path | display_path }}</td><td>{{ entry.version.entry_type }}</td>
+        <td>{{ entry.path | display_path }}</td><td>{{ ui.label(entry.version.entry_type, ui.entries) }}</td>
         <td class="tiny"><code>{{ entry.version.content_id or '-' }}</code></td><td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
         <td><code>{{ entry.version.mode | modeformat }}</code></td>
         <td>{% if restore_available and entry.version.entry_type == 'FILE' %}<a class="button tiny" href="/restore/download?repo={{ repo }}&snapshot={{ snapshot }}&path={{ entry.path | display_path | urlquote }}">下载</a>{% endif %}</td>
       </tr>
-    {% else %}<tr><td colspan="6" class="muted">没有条目；可选择目录或输入搜索词。</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="6" class="muted">{% if not snapshots %}此仓库还没有可浏览的快照。{% elif query %}没有匹配的文件，请尝试其他关键词。{% else %}此路径下没有条目，请核对快照或目录。{% endif %}</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>
 {% if history %}
 <section class="panel"><h2>路径历史版本</h2>
-  <div class="table-wrap"><table><thead><tr><th>版本</th><th>类型</th><th>权限</th><th>mtime</th><th>内容 ID</th></tr></thead><tbody>
-  {% for v in history %}<tr><td><code class="tiny">{{ v.entry_version_id }}</code></td><td>{{ v.entry_type }}</td><td><code>{{ v.mode | modeformat }}</code></td><td>{{ v.mtime_ns | dtformat }}</td><td><code class="tiny">{{ v.content_id or '-' }}</code></td></tr>{% endfor %}
+  <div class="table-wrap"><table><thead><tr><th>版本</th><th>类型</th><th>权限</th><th>修改时间</th><th>内容 ID</th></tr></thead><tbody>
+  {% for v in history %}<tr><td><code class="tiny">{{ v.entry_version_id }}</code></td><td>{{ ui.label(v.entry_type, ui.entries) }}</td><td><code>{{ v.mode | modeformat }}</code></td><td>{{ v.mtime_ns | dtformat }}</td><td><code class="tiny">{{ v.content_id or '-' }}</code></td></tr>{% endfor %}
   </tbody></table></div>
 </section>
 {% endif %}
-<div class="muted small">目录/整份恢复使用同一恢复执行器；单文件浏览器下载由加密/恢复模块提供流式解密。</div>
+{% else %}
+<section class="panel"><h2>选择恢复来源</h2><p class="muted">{% if repos %}请先在上方选择备份仓库，再选择要浏览或恢复的快照。{% else %}还没有备份仓库。<a href="/tasks/new">创建备份任务</a>并完成首次备份后，即可在此浏览和恢复。{% endif %}</p></section>
 {% endif %}
 {% endblock %}

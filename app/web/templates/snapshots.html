@@ -1,11 +1,12 @@
 {% extends "base.html" %}
-{% block title %}快照 · NAS 115 Backup{% endblock %}
+{% import "ui_labels.html" as ui %}
+{% block title %}快照与保留 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>快照与保留</h1><p class="muted">云端目录索引是提交记录；淘汰只从链首合并，密文对象按可达性回收。</p></div></div>
+<div class="page-head"><div><h1>快照与保留</h1><p class="muted">浏览备份快照、比较历史版本，并管理保存在 115 上的恢复点。</p></div></div>
 <form method="get" action="/snapshots" class="panel inline-form">
-  <label>选择仓库
+  <label>备份仓库
     <select name="repo" data-autosubmit="1">
-      <option value="">— 选择 —</option>
+      <option value="">— 请选择备份仓库 —</option>
       {% for r in repos %}<option value="{{ r.repo_id }}" {% if r.repo_id == selected %}selected{% endif %}>{{ r.name }} ({{ r.dataset }})</option>{% endfor %}
     </select>
   </label>
@@ -13,41 +14,49 @@
 </form>
 {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
 {% if selected %}
-  {% if job %}<div class="flash ok">{{ job.kind }} · {{ job.phase }} · {{ job.message }}</div>{% endif %}
+  {% if job %}<div class="flash ok">{{ ui.label(job.kind, ui.kinds) }} · {{ ui.phase(job.phase) }} · {{ job.message }}</div>{% endif %}
   <div class="two-col">
     <section class="panel">
-      <h2>远端恢复点</h2>
+      <h2>远端恢复点（本地已提交记录）</h2>
+      <p class="muted small">此处显示本地已提交记录。如需检查 115 当前数据，请点击“校验远端”。</p>
       {% if remote_status %}
-        <p class="muted">当前代次 <strong>{{ remote_status.generation }}</strong> · 提交 <code>{{ remote_status.commit_id[:12] }}…</code> · 恢复点 <strong>{{ remote_status.recovery_points }}</strong> / 上限 {{ remote_status.max_remote_snapshots or '全部' }}</p>
+        <p class="muted">远端索引代次 <strong>{{ remote_status.generation }}</strong> · 提交 <code>{{ remote_status.commit_id[:12] }}…</code> · 恢复点 <strong>{{ remote_status.recovery_points }}</strong> / 上限 {{ remote_status.max_remote_snapshots or '不限' }}</p>
         <div class="table-wrap"><table><thead><tr><th>#</th><th>快照</th><th>类型</th><th>源时间</th><th>清单</th><th></th></tr></thead><tbody>
-          {% for s in remote_points %}<tr><td>{{ s.commit_order }}</td><td><code class="tiny">{{ s.snapshot_id }}</code></td><td>{{ s.snapshot_type }}</td><td>{{ s.source_created_at_ns | dtformat }}</td><td><code class="tiny">{{ s.manifest.object_id[:10] }}…</code></td><td><a href="/snapshots/{{ selected }}/browse?snapshot_id={{ s.snapshot_id }}">浏览</a></td></tr>{% endfor %}
+          {% for s in remote_points %}<tr><td>{{ s.commit_order }}</td><td><code class="tiny">{{ s.snapshot_id }}</code></td><td>{{ ui.label(s.snapshot_type, ui.sources) }}</td><td>{{ s.source_created_at_ns | dtformat }}</td><td><code class="tiny">{{ s.manifest_root_object_id or '-' }}</code></td><td><a href="/snapshots/{{ selected }}/browse?snapshot_id={{ s.snapshot_id }}">浏览</a></td></tr>
+          {% else %}<tr><td colspan="6" class="muted">本地已提交记录中没有恢复点可供浏览。</td></tr>{% endfor %}
         </tbody></table></div>
       {% else %}
-        <p class="muted">还没有已提交的远端目录索引。首次备份提交后出现。</p>
+        <p class="muted">{% if error %}未能读取本地已提交记录，请查看上方提示。{% else %}暂无远端目录索引的本地提交记录。首次备份提交成功后会在此显示。{% endif %}</p>
       {% endif %}
     </section>
     <section class="panel">
-      <h2>保留操作</h2>
-      <form method="post" action="/snapshots/{{ selected }}/retention" class="stack compact" data-confirm="调低保留上限会从链首自动合并；确定继续？">
+      <h2>保留与清理</h2>
+      <details class="form-help">
+        <summary><span aria-hidden="true">ⓘ</span> 合并快照和清理对象有什么区别？</summary>
+        <p>合并会缩减最早的恢复点。对象清理（GC）只处理不再被保留索引引用的加密对象，并遵守在<a href="/settings">设置</a>中配置的回退窗口和清理隔离期。</p>
+      </details>
+      <form method="post" action="/snapshots/{{ selected }}/retention" class="stack compact" data-confirm="调低上限会安排合并最早的恢复点。确定继续？">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label>max_remote_snapshots（空 = 全部）
-          <input type="number" min="1" name="max_remote_snapshots" value="{{ remote_status.max_remote_snapshots if remote_status and remote_status.max_remote_snapshots else '' }}">
-        </label>
-        <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认调低/应用</label>
+        <div class="form-field">
+          <label>远端恢复点上限（个）
+            <input type="number" min="1" name="max_remote_snapshots" value="{{ remote_status.max_remote_snapshots if remote_status and remote_status.max_remote_snapshots else '' }}" aria-describedby="snapshot-retention-help">
+          </label>
+          <p class="field-help" id="snapshot-retention-help">留空则保留全部。调低上限前请确认不再需要最早的恢复点。</p>
+        </div>
+        <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认调低远端恢复点上限</label>
         <button class="primary" type="submit">应用保留策略</button>
       </form>
       <div class="button-row">
-        <form method="post" action="/snapshots/{{ selected }}/compact" class="inline" data-confirm="立即按当前上限执行一次独立合并？">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="confirm" value="yes"><button class="button" type="submit">立即合并</button>
+        <form method="post" action="/snapshots/{{ selected }}/compact" class="inline" data-confirm="确定按当前保留上限合并最早的恢复点？">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="confirm" value="yes"><button class="button" type="submit">立即合并恢复点</button>
         </form>
-        <form method="post" action="/snapshots/{{ selected }}/gc" class="inline" data-confirm="运行远端 GC（删除须经二次确认）？">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">运行 GC</button>
+        <form method="post" action="/snapshots/{{ selected }}/gc" class="inline" data-confirm="确定检查并清理符合删除条件的远端对象？">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">运行对象清理（GC）</button>
         </form>
         <form method="post" action="/snapshots/{{ selected }}/verify" class="inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">校验远端</button>
         </form>
       </div>
-      <p class="muted small">回退窗口与 GC 隔离期在设置页配置。回退窗口内旧索引不会被删除；确认删除使用按 ID 查询 + 完整父目录列表双重证据。</p>
     </section>
   </div>
 
@@ -55,19 +64,21 @@
     <h2>本地逻辑快照</h2>
     {% if points %}
     <div class="table-wrap"><table><thead><tr><th>#</th><th>快照 ID</th><th>类型</th><th>源时间</th><th>ZFS GUID</th><th>清单对象</th><th></th></tr></thead><tbody>
-      {% for s in points %}<tr><td>{{ s.commit_order }}</td><td><code class="tiny">{{ s.snapshot_id }}</code></td><td>{{ s.snapshot_type }}</td><td>{{ s.source_created_at_ns | dtformat }}</td><td><code class="tiny">{{ s.source_snapshot_guid }}</code></td><td><code class="tiny">{{ s.manifest_root_object_id or '-' }}</code></td><td><a href="/snapshots/{{ selected }}/browse?snapshot_id={{ s.snapshot_id }}">浏览</a></td></tr>{% endfor %}
+      {% for s in points %}<tr><td>{{ s.commit_order }}</td><td><code class="tiny">{{ s.snapshot_id }}</code></td><td>{{ ui.label(s.snapshot_type, ui.sources) }}</td><td>{{ s.source_created_at_ns | dtformat }}</td><td><code class="tiny">{{ s.source_snapshot_guid }}</code></td><td><code class="tiny">{{ s.manifest_root_object_id or '-' }}</code></td><td><a href="/snapshots/{{ selected }}/browse?snapshot_id={{ s.snapshot_id }}">浏览</a></td></tr>{% endfor %}
     </tbody></table></div>
-    {% else %}<p class="muted">无本地快照。</p>{% endif %}
-    <p class="muted small">比较任意两个仍可恢复的快照：<a href="/snapshots/{{ selected }}/compare">打开比较</a></p>
+    {% else %}<p class="muted">还没有本地逻辑快照。首次备份成功后会在这里显示。</p>{% endif %}
+    <p class="muted small"><a href="/snapshots/{{ selected }}/compare">比较两个快照</a>，查看文件内容和属性变化。至少需要两个逻辑快照。</p>
   </section>
 
   <section class="panel">
-    <h2>GC 候选</h2>
+    <h2>待清理对象（GC）</h2>
     {% if gc_candidates %}
     <div class="table-wrap"><table><thead><tr><th>对象</th><th>远端文件 ID</th><th>状态</th><th>尝试</th><th>原因</th><th>确认时间</th></tr></thead><tbody>
       {% for c in gc_candidates %}<tr><td><code class="tiny">{{ c.object_id }}</code></td><td>{{ c.remote_file_id or '-' }}</td><td>{{ c.state }}</td><td>{{ c.attempts }}</td><td class="small">{{ c.reason or '' }}</td><td>{{ c.confirmed_at_ns | dtformat }}</td></tr>{% endfor %}
     </tbody></table></div>
     {% else %}<p class="muted">没有待清理对象。</p>{% endif %}
   </section>
+{% else %}
+  <section class="panel"><h2>选择要查看的仓库</h2><p class="muted">{% if repos %}请先在上方选择备份仓库，查看它的恢复点与保留策略。{% else %}还没有备份仓库。<a href="/tasks/new">创建备份任务</a>并完成首次备份后，即可查看快照。{% endif %}</p></section>
 {% endif %}
 {% endblock %}

@@ -1,0 +1,35 @@
+{% set statuses = {
+  'ACTIVE': '已启用', 'DISABLED': '已禁用', 'RETIRED': '已退役',
+  'QUEUED': '排队中', 'RUNNING': '运行中', 'COMPLETED': '已完成',
+  'FAILED': '失败', 'ERROR': '错误', 'BLOCKED': '受阻', 'WAIT_AUTH': '等待 115 授权',
+  'CANCELLED': '已取消', 'ABANDONED': '已放弃', 'PAUSED': '已暂停',
+  'WAITING': '等待中', 'RATE_LIMITED': '受限流影响', 'GC_BLOCKED': '清理受阻'
+} %}
+{% set sources = {'BASE': '基线快照', 'INCREMENTAL': '增量快照'} %}
+{% set entries = {'FILE': '文件', 'DIRECTORY': '目录', 'SYMLINK': '符号链接'} %}
+{% set diff = {
+  'ADDED': '新增', 'REMOVED': '删除', 'TYPE_CHANGED': '类型变化',
+  'CONTENT_CHANGED': '内容变化', 'PROPS_CHANGED': '属性变化', 'UNCHANGED': '无变化'
+} %}
+{% set kinds = {
+  'backup': '备份', 'restore': '恢复', 'compact': '合并恢复点', 'gc': '清理对象',
+  'verify': '校验远端', 'reconcile': '仓库对账', 'reconcile-all': '全仓库对账',
+  'cleanup-history': '清理历史快照', 'repair-index': '修复本地索引',
+  'db-maintenance': '数据库维护'
+} %}
+{% set phases = {
+  'STARTING': '正在启动', 'PLANNING': '准备任务', 'PINNING': '创建并锁定源快照',
+  'SCANNING': '扫描文件', 'PROCESSING': '处理文件', 'UPLOADING': '上传对象',
+  'COMPACTING': '合并恢复点', 'VERIFYING': '正在校验', 'PREPARING_INDEX': '准备索引',
+  'BACKING_UP_DB': '备份索引数据库', 'COMMITTING': '提交索引', 'RECONCILING': '核对提交',
+  'APPLYING': '应用更新', 'ABORTING': '正在停止', 'RESTORING': '恢复文件',
+  'DOWNLOADING': '下载对象', 'VERIFYING_DB': '检查数据库', 'GC': '清理对象',
+  'CLEANING_HISTORY': '清理历史快照', 'WAIT_GC': '等待清理', 'GC_CHECK': '检查待清理对象',
+  'RETIRING_CATALOG': '退役旧索引', 'WAIT_DELETE_CONFIRMATION': '等待删除确认',
+  'GC_RECHECK': '复查待清理对象', 'DELETING': '删除对象', 'GC_COMPLETED': '清理完成'
+} %}
+{% macro label(code, choices) -%}{{ choices.get(code, code) }}{%- endmacro %}
+{% macro phase(code) -%}{{ label(code, phases if code in phases else statuses) }}{%- endmacro %}
+{% macro status(code) -%}
+<span class="badge {{ code | lower }}" title="{{ code }}">{{ label(code, statuses) }}</span>
+{%- endmacro %}

@@ -31,6 +31,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from app.cloud115.errors import OssError, OssPermanentError, OssTransientError
+from app.cloud115.scheduler import FifoRequestScheduler, RetryPolicy, parse_retry_after
 from app.config import Cloud115Settings
 from app.errors import (
     RemoteWriteUncertainError,
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 SIGNED_SUBRESOURCES = frozenset(
     {"uploads", "uploadId", "partNumber", "sequential", "x-oss-enable-sha1"}
 )
+THROTTLE_CODES = frozenset({"SlowDown", "TooManyRequests", "Throttling"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +77,7 @@ class OssClient:
         *,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
-        scheduler=None,
+        scheduler: FifoRequestScheduler | None = None,
     ) -> None:
         if not credentials.endpoint:
             raise ValidationError("OSS endpoint is required")
@@ -98,7 +100,7 @@ class OssClient:
             headers={"User-Agent": settings.user_agent},
         )
         self._sleep = sleep
-        self._scheduler = scheduler
+        self._scheduler = scheduler or FifoRequestScheduler(RetryPolicy.for_cloud_settings(settings))
         self._endpoint_base = credentials.endpoint.rstrip("/")
         host = (parsed.hostname or "").lower()
         # Aliyun's standard regional endpoints require virtual-hosted style
@@ -194,6 +196,7 @@ class OssClient:
         method: str,
         object_key: str,
         *,
+        operation: str,
         query: Sequence[tuple[str, str]] = (),
         headers: Mapping[str, str] | None = None,
         body: bytes | Callable[[], Iterable[bytes]] | None = None,
@@ -208,18 +211,34 @@ class OssClient:
         attempt = 0
         rate_attempt = 0
         while True:
-            request_headers = self._sign(method, object_key, base_headers, query)
-            payload: Any = body() if callable(body) else body
             try:
-                if self._scheduler is not None:
-                    with self._scheduler.slot():
-                        response = self._http.request(
-                            method, url, headers=request_headers, content=payload
-                        )
-                else:
+                with self._scheduler.slot():
+                    # Generate Date and open the body only after admission.
+                    request_headers = self._sign(method, object_key, base_headers, query)
+                    payload: Any = body() if callable(body) else body
                     response = self._http.request(
                         method, url, headers=request_headers, content=payload
                     )
+                    if response.status_code in expect:
+                        return response
+                    # A generic 5xx is not necessarily a rejected write.
+                    error = self._error_from_response(response)
+                    code = error.upstream_code
+                    retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                    if response.status_code == 429 or code in THROTTLE_CODES:
+                        self._scheduler.on_rate_limit(
+                            rate_attempt, endpoint=f"OSS:{operation}",
+                            upstream_code=code if code in THROTTLE_CODES else response.status_code,
+                            upstream_status=response.status_code, retry_after=retry_after,
+                        )
+                        rate_attempt += 1
+                        continue
+                    if response.status_code == 503 and retry_after is not None:
+                        # Honor service unavailability without assuming a write was rejected.
+                        self._scheduler.penalize(
+                            attempt, retry_after=retry_after, endpoint=f"OSS:{operation}",
+                            upstream_code=503, upstream_status=503,
+                        )
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 if attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
@@ -237,26 +256,6 @@ class OssClient:
                     f"OSS request outcome unknown ({type(exc).__name__})"
                 ) from exc
 
-            if response.status_code in expect:
-                return response
-            if response.status_code == 429:
-                retry_after = _retry_after(response)
-                if self._scheduler is not None and (
-                    rate_attempt + 1 < self.settings.rate_limit_max_attempts
-                ):
-                    self._scheduler.penalize(
-                        rate_attempt, retry_after=retry_after
-                    )
-                    self._scheduler.retry_events += 1
-                    rate_attempt += 1
-                    continue
-                if attempt < self.settings.max_retries:
-                    self._sleep(retry_after)
-                    attempt += 1
-                    continue
-                raise OssTransientError(
-                    "OSS rate limited", http_status=429, retryable=True
-                )
             if response.status_code >= 500:
                 if idempotent and attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
@@ -267,7 +266,7 @@ class OssClient:
                     http_status=response.status_code,
                     retryable=True,
                 )
-            raise self._error_from_response(response)
+            raise error
 
     def _backoff(self, attempt: int) -> float:
         return min(
@@ -345,6 +344,7 @@ class OssClient:
         response = self._request(
             "PUT",
             object_key,
+            operation="PutObject",
             headers=headers,
             body=body_factory,
             content_length=length,
@@ -362,6 +362,7 @@ class OssClient:
         response = self._request(
             "POST",
             object_key,
+            operation="InitiateMultipartUpload",
             query=(
                 ("uploads", ""),
                 ("sequential", ""),
@@ -391,6 +392,7 @@ class OssClient:
         response = self._request(
             "PUT",
             object_key,
+            operation="UploadPart",
             query=(("partNumber", str(part_number)), ("uploadId", upload_id)),
             headers={"Content-Type": "application/octet-stream"},
             body=body_factory,
@@ -409,6 +411,7 @@ class OssClient:
             response = self._request(
                 "GET",
                 object_key,
+                operation="ListParts",
                 query=(
                     ("uploadId", upload_id),
                     ("part-number-marker", marker),
@@ -458,6 +461,7 @@ class OssClient:
         response = self._request(
             "POST",
             object_key,
+            operation="CompleteMultipartUpload",
             query=(("uploadId", upload_id),),
             headers=headers,
             body=body,
@@ -479,6 +483,7 @@ class OssClient:
             self._request(
                 "DELETE",
                 object_key,
+                operation="AbortMultipartUpload",
                 query=(("uploadId", upload_id),),
                 idempotent=True,
                 expect=(200, 204),
@@ -517,11 +522,3 @@ def _child_int(root: ET.Element, name: str) -> int | None:
         return int(text)
     except (TypeError, ValueError):
         return None
-
-
-def _retry_after(response: httpx.Response) -> float:
-    raw = response.headers.get("Retry-After", "")
-    try:
-        return max(0.0, float(raw))
-    except (TypeError, ValueError):
-        return 1.0

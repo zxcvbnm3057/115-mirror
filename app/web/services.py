@@ -30,6 +30,7 @@ from app.errors import (
     ConfigError,
     ConflictError,
     NotFoundError,
+    RateLimitedError,
     ValidationError,
 )
 from app.restore.engine import RestoreContentReader, RestoreExecutor, restore_target_parts
@@ -39,6 +40,7 @@ from app.snapshot.remote import RemoteSnapshotService
 from app.utils.atomic import FileLock
 from app.web.alerts import AlertService
 from app.web.audit import AuditLog
+from app.web.quota import QuotaMonitor
 from app.web.registry import RepositoryRecord, RepositoryRegistry
 from app.web.runtime import RuntimeStore
 
@@ -217,7 +219,7 @@ class CloudBundle:
     fingerprint: tuple[str, ...]
 
     def close(self) -> None:
-        for item in (self.downloader, self.uploader, self.client):
+        for item in (self.downloader, self.uploader, self.client, self.client.tokens):
             with contextlib.suppress(Exception):
                 item.close()
 
@@ -274,6 +276,7 @@ class AppContext:
         self._active_lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nasb-job")
         self._closed = False
+        self.quota = QuotaMonitor(self._fetch_quota)
         effective = self.effective_settings()
         self.alerts = AlertService(
             effective.paths.log_dir / "alerts.jsonl",
@@ -300,6 +303,7 @@ class AppContext:
         if self._closed:
             return
         self._closed = True
+        self.quota.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
         with self._cloud_lock:
             if self._cloud is not None:
@@ -312,8 +316,34 @@ class AppContext:
             handle.close()
 
     # ------------------------------------------------------------------- cloud
+    def _fetch_quota(self):
+        client = self.cloud().client
+        with client.scheduler.fail_fast_on_cooldown():
+            return client.user_info()
+
+    def cloud_status(self) -> dict[str, Any]:
+        """Snapshot existing counters only; do not open a client from the UI."""
+        with self._cloud_lock:
+            bundle = self._cloud
+        return bundle.client.scheduler.stats() if bundle is not None else {}
+
+    def refresh_115_token(self) -> None:
+        client = self.cloud().client
+        with client.scheduler.fail_fast_on_cooldown(), client.scheduler.slot():
+            try:
+                client.tokens.refresh(force=True)
+            except RateLimitedError as exc:
+                client.scheduler.penalize(
+                    0, retry_after=exc.retry_after, endpoint="/open/refreshToken",
+                    upstream_code=exc.upstream_code,
+                    upstream_status=exc.details.get("upstream_status"),
+                )
+                raise
+
     def cloud(self) -> CloudBundle:
         with self._cloud_lock:
+            if self._closed:
+                raise BlockedError("service is shutting down")
             if self._cloud is not None:
                 return self._cloud
             effective = self.effective_settings()
@@ -447,6 +477,15 @@ class AppContext:
                     details=result,
                 )
         except AppError as exc:
+            diagnostics = {}
+            if isinstance(exc, RateLimitedError):
+                diagnostics = {
+                    "endpoint": exc.details.get("endpoint"),
+                    "upstream_status": exc.details.get("upstream_status"),
+                    "upstream_code": exc.upstream_code,
+                    "retry_after": exc.retry_after,
+                }
+                self.progress.update(job_id, metrics=diagnostics)
             status = "CANCELLED" if exc.code == "CANCELLED" else (
                 "BLOCKED"
                 if exc.code in {"RATE_LIMITED", "WAIT_AUTH", "BLOCKED", "GC_BLOCKED"}
@@ -455,7 +494,7 @@ class AppContext:
             self.progress.finish(
                 job_id, status=status, error=exc.message, message=exc.code
             )
-            logger.warning("web job %s failed: %s", kind, exc)
+            logger.warning("web job %s %s: %s %s", kind, status, exc, diagnostics)
             self.alerts.emit(
                 "BACKUP_FAILED" if kind == "backup" else "JOB_FAILED",
                 severity="CRITICAL" if status in {"BLOCKED", "WAIT_AUTH"} else "ERROR",

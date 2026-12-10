@@ -36,7 +36,7 @@ from app.cloud115.models import (
     require_id,
     upload_target,
 )
-from app.cloud115.scheduler import FifoRequestScheduler, RetryPolicy
+from app.cloud115.scheduler import FifoRequestScheduler, RetryPolicy, parse_retry_after
 from app.cloud115.token import (
     ACCESS_TOKEN_INVALID_CODES,
     TERMINAL_AUTH_CODES,
@@ -59,6 +59,11 @@ logger = logging.getLogger(__name__)
 NOT_FOUND_CODES = frozenset({20004})
 TERMINAL_BUSINESS_AUTH_CODES = TERMINAL_AUTH_CODES
 RATE_LIMIT_CODES = frozenset({40140117})
+RATE_LIMIT_MARKERS = (
+    "访问上限", "请求上限", "限流", "请求过于频繁", "请求太频繁",
+    "访问过于频繁", "访问太频繁", "操作过于频繁", "操作太频繁",
+    "too many requests", "rate limit",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,14 +200,7 @@ class Open115Client:
         self._sleep = sleep
         self._token_lock = threading.Lock()
         self.scheduler = FifoRequestScheduler(
-            RetryPolicy(
-                max_attempts=settings.rate_limit_max_attempts,
-                base_delay_seconds=settings.rate_limit_base_delay_seconds,
-                max_delay_seconds=settings.rate_limit_max_delay_seconds,
-                jitter_seconds=settings.rate_limit_jitter_seconds,
-                min_interval_seconds=settings.api_min_interval_seconds,
-            ),
-            sleep=sleep,
+            RetryPolicy.for_cloud_settings(settings),
         )
         self._upload_token: UploadToken | None = None
 
@@ -226,7 +224,11 @@ class Open115Client:
         return f"{self.settings.api_base}{path}"
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.tokens.get_access_token()}"}
+        token = (
+            self.tokens.get_access_token(fresh_only=True)
+            if self.scheduler.is_fail_fast else self.tokens.get_access_token()
+        )
+        return {"Authorization": f"Bearer {token}"}
 
     @staticmethod
     def _form_value(value: Any) -> str:
@@ -261,21 +263,81 @@ class Open115Client:
         token_retried = False
         attempt = 0
         rate_attempt = 0
+        fail_fast = self.scheduler.is_fail_fast
+        request_options = {}
+        if fail_fast:
+            request_options["timeout"] = httpx.Timeout(**{
+                phase: min(value, 5.0) if value is not None else 5.0
+                for phase, value in self._http.timeout.as_dict().items()
+            })
         while True:
-            headers = self._headers()
+            payload: Any = None
+            json_error: ValueError | None = None
             try:
                 with self.scheduler.slot():
+                    try:
+                        headers = self._headers()
+                    except RateLimitedError as exc:
+                        self._record_passport_limit(exc)
+                        raise
                     response = self._http.request(
                         method,
                         url,
                         params=query,
                         files=body,
                         headers=headers,
+                        **request_options,
                     )
+                    if response.status_code == 429:
+                        self.scheduler.on_rate_limit(
+                            rate_attempt, endpoint=path, upstream_code=429,
+                            upstream_status=429,
+                            retry_after=parse_retry_after(response.headers.get("Retry-After")),
+                        )
+                        rate_attempt += 1
+                        continue
+                    if response.status_code == 503:
+                        retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                        if retry_after is not None:
+                            self.scheduler.penalize(
+                                attempt, retry_after=retry_after, endpoint=path,
+                                upstream_code=503, upstream_status=503,
+                            )
+                    if response.status_code < 500:
+                        try:
+                            payload = response.json()
+                        except ValueError as exc:
+                            json_error = exc
+                        if isinstance(payload, dict) and _is_rate_limited(payload):
+                            code = _code(payload)
+                            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                            # 40140117 is the documented refresh frequency limit.
+                            if code in RATE_LIMIT_CODES:
+                                retry_after = max(60.0, retry_after or 0.0)
+                            self.scheduler.on_rate_limit(
+                                rate_attempt, endpoint=path, upstream_code=code,
+                                upstream_status=response.status_code, retry_after=retry_after,
+                            )
+                            rate_attempt += 1
+                            continue
+                        if (
+                            isinstance(payload, dict)
+                            and _code(payload) in ACCESS_TOKEN_INVALID_CODES
+                            and not token_retried
+                        ):
+                            if fail_fast:
+                                raise TransientUpstreamError("115 access token needs refresh")
+                            token_retried = True
+                            try:
+                                self.tokens.reload_or_refresh(stale_access_token=headers["Authorization"][7:])
+                            except RateLimitedError as exc:
+                                self._record_passport_limit(exc)
+                                raise
+                            continue
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 # The request never reached the server; safe to retry even for
                 # non-idempotent calls.
-                if attempt < self.settings.max_retries:
+                if not fail_fast and attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
                     attempt += 1
                     continue
@@ -283,28 +345,21 @@ class Open115Client:
                     f"cannot connect to 115: {type(exc).__name__}"
                 ) from exc
             except httpx.HTTPError as exc:
-                if idempotent and attempt < self.settings.max_retries:
+                if not fail_fast and idempotent and attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
                     attempt += 1
                     continue
+                if idempotent:
+                    raise TransientUpstreamError(
+                        f"115 request failed ({type(exc).__name__})", details={"path": path}
+                    ) from exc
                 raise RemoteWriteUncertainError(
                     f"115 request outcome unknown ({type(exc).__name__})",
                     details={"path": path, "method": method},
                 ) from exc
 
-            if response.status_code == 429:
-                retry_after = self._retry_after(response)
-                if rate_attempt + 1 >= self.settings.rate_limit_max_attempts:
-                    raise RateLimitedError(
-                        "115 API rate limited after retry budget",
-                        retry_after=retry_after,
-                    )
-                self.scheduler.penalize(rate_attempt, retry_after=retry_after)
-                self.scheduler.retry_events += 1
-                rate_attempt += 1
-                continue
             if response.status_code >= 500:
-                if idempotent and attempt < self.settings.max_retries:
+                if not fail_fast and idempotent and attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
                     attempt += 1
                     continue
@@ -315,10 +370,8 @@ class Open115Client:
                     details={"path": path, "uncertain": not idempotent},
                 )
 
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                if idempotent and attempt < self.settings.max_retries:
+            if json_error is not None:
+                if not fail_fast and idempotent and attempt < self.settings.max_retries:
                     self._sleep(self._backoff(attempt))
                     attempt += 1
                     continue
@@ -326,19 +379,12 @@ class Open115Client:
                     "115 API returned non-JSON data",
                     http_status=response.status_code,
                     details={"path": path},
-                ) from exc
+                ) from json_error
             if not isinstance(payload, dict):
                 raise UpstreamError("115 API returned an unexpected payload")
 
             code = _code(payload)
             state_ok = _state_ok(payload)
-            if code in ACCESS_TOKEN_INVALID_CODES and not token_retried:
-                token_retried = True
-                try:
-                    self.tokens.reload_or_refresh(stale_access_token=headers["Authorization"][7:])
-                except AuthRequiredError:
-                    raise
-                continue
             if code in TERMINAL_BUSINESS_AUTH_CODES:
                 self.tokens.mark_auth_required(
                     f"115 API returned terminal code {code}"
@@ -350,22 +396,15 @@ class Open115Client:
             if code in allow_codes:
                 return payload
             if not state_ok:
-                try:
-                    self._raise_business_error(payload, path=path)
-                except RateLimitedError as exc:
-                    if rate_attempt + 1 >= self.settings.rate_limit_max_attempts:
-                        raise RateLimitedError(
-                            f"{exc.message} (retry budget exhausted)",
-                            retry_after=exc.retry_after,
-                            upstream_code=exc.upstream_code,
-                        ) from exc
-                    self.scheduler.penalize(
-                        rate_attempt, retry_after=exc.retry_after
-                    )
-                    self.scheduler.retry_events += 1
-                    rate_attempt += 1
-                    continue
+                self._raise_business_error(payload, path=path)
             return payload
+
+    def _record_passport_limit(self, error: RateLimitedError) -> None:
+        error.retry_after = self.scheduler.penalize(
+            0, retry_after=error.retry_after, endpoint=error.details.get("endpoint"),
+            upstream_code=error.upstream_code,
+            upstream_status=error.details.get("upstream_status"),
+        )
 
     def _backoff(self, attempt: int) -> float:
         return min(
@@ -373,27 +412,12 @@ class Open115Client:
             self.settings.backoff_base_seconds * (2**attempt),
         )
 
-    @staticmethod
-    def _retry_after(response: httpx.Response) -> float:
-        raw = response.headers.get("Retry-After", "")
-        try:
-            return max(0.0, float(raw))
-        except (TypeError, ValueError):
-            return 1.0
-
     def _raise_business_error(self, payload: Mapping[str, Any], *, path: str) -> None:
         code = _code(payload)
         message = as_text(payload.get("message")) or f"115 API error ({code})"
         details = {"path": path, "upstream_code": code}
         if code in NOT_FOUND_CODES or "文件不存在" in message or "不存在" in message:
             raise RemoteNotFoundError(message, upstream_code=code, details=details)
-        if code in RATE_LIMIT_CODES:
-            raise RateLimitedError(message, upstream_code=code)
-        if any(
-            marker in message
-            for marker in ("访问上限", "限流", "频繁", "too many", "rate limit")
-        ):
-            raise RateLimitedError(message, upstream_code=code)
         if "空间不足" in message or "quota" in message.lower():
             raise RemoteSpaceError(message, upstream_code=code, details=details)
         if "权限" in message or "无权" in message:
@@ -597,6 +621,8 @@ class Open115Client:
                 return entry
         try:
             created = self.folder_add(parent, name)
+        except RateLimitedError:
+            raise
         except (RemoteWriteUncertainError, TransientUpstreamError) as exc:
             created = self._reconcile_folder_create(parent, name, exc)
         # Verify the created folder is a child of the requested parent.
@@ -618,6 +644,8 @@ class Open115Client:
                     for entry in self.iter_folder(parent)
                     if entry.name == name and entry.is_folder
                 ]
+            except RateLimitedError:
+                raise
             except UpstreamError:
                 matches = []
             if len(matches) == 1:
@@ -932,6 +960,16 @@ def _state_ok(payload: Mapping[str, Any]) -> bool:
     if "state" in payload:
         return as_bool(payload.get("state"))
     return _code(payload) == 0
+
+
+def _is_rate_limited(payload: Mapping[str, Any]) -> bool:
+    code = _code(payload)
+    if code in RATE_LIMIT_CODES:
+        return True
+    if code in NOT_FOUND_CODES or code in TERMINAL_AUTH_CODES or code in ACCESS_TOKEN_INVALID_CODES:
+        return False
+    message = as_text(payload.get("message")).casefold()
+    return not _state_ok(payload) and any(marker in message for marker in RATE_LIMIT_MARKERS)
 
 
 def _nested(mapping: Mapping[str, Any], *keys: str) -> Any:

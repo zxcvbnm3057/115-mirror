@@ -7,8 +7,9 @@ import secrets
 import shutil
 import time
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
@@ -21,6 +22,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from app.database.schema import PublishState, SwitchState
 from app.errors import (
     AppError,
     NotFoundError,
@@ -39,6 +41,8 @@ from app.web.services import AppContext, UnavailableContentReader
 
 router = APIRouter()
 
+# Blocking handlers use FastAPI's worker pool. Only the small liveness/progress
+# handlers below run on the event loop.
 
 def context(request: Request) -> AppContext:
     return request.app.state.context
@@ -46,6 +50,25 @@ def context(request: Request) -> AppContext:
 
 def build_router() -> APIRouter:
     return router
+
+
+def _local_commit(handle):
+    meta = handle.index.meta()
+    if not meta.generation:
+        return None
+    commit = handle.ledger.commit_by_generation(meta.generation)
+    if (commit is None or commit.commit_id != meta.commit_id
+            or commit.publish_state != PublishState.PUBLISHED
+            or commit.index_switch_state != SwitchState.SWITCHED):
+        return None
+    maximum = handle.ledger.max_remote_snapshots()
+    return SimpleNamespace(
+        generation=commit.generation,
+        commit_id=commit.commit_id,
+        catalog_sha1=commit.catalog_sha1 or "",
+        recovery_points=handle.index.stats().snapshot_count,
+        max_remote_snapshots=maximum,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +82,7 @@ async def healthz() -> JSONResponse:
 
 
 @router.get("/setup", response_class=HTMLResponse)
-async def setup_page(request: Request):
+def setup_page(request: Request):
     auth = request.app.state.auth
     if auth.has_admin():
         return RedirectResponse("/", status_code=303)
@@ -67,7 +90,7 @@ async def setup_page(request: Request):
 
 
 @router.post("/setup", response_class=HTMLResponse)
-async def setup_submit(
+def setup_submit(
     request: Request,
     username: str = Form(...),
     password: str = Form(...),
@@ -100,12 +123,12 @@ async def setup_submit(
 
 
 @router.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, next: str = "/"):
+def login_page(request: Request, next: str = "/"):
     return render(request, "login.html", next_path=safe_next(next), error=None)
 
 
 @router.post("/login", response_class=HTMLResponse)
-async def login_submit(
+def login_submit(
     request: Request,
     username: str = Form(...),
     password: str = Form(...),
@@ -148,7 +171,7 @@ async def login_submit(
 
 
 @router.post("/logout")
-async def logout(request: Request, csrf_token: str = Form("")):
+def logout(request: Request, csrf_token: str = Form("")):
     check_csrf(request, csrf_token)
     session = request.state.session
     if session is not None:
@@ -167,7 +190,7 @@ async def logout(request: Request, csrf_token: str = Form("")):
 
 
 @router.get("/", response_class=HTMLResponse)
-async def dashboard(request: Request):
+def dashboard(request: Request):
     ctx = context(request)
     cards = []
     totals = {
@@ -179,7 +202,6 @@ async def dashboard(request: Request):
         "index_bytes": 0,
     }
     latest = None
-    quota = None
     for record in ctx.registry.list():
         totals["repos"] += 1
         card: dict[str, Any] = {
@@ -211,26 +233,21 @@ async def dashboard(request: Request):
                 if latest is None or last_time > latest[0]:
                     latest = (last_time, record.name, record.last_status)
                 card["points"] = snapshots[-3:]
-            try:
-                status = ctx.repo_remote(record.repo_id).status()
-                if status is not None:
-                    card["generation"] = status.generation
-            except Exception as exc:  # noqa: BLE001 - remote display only
-                card["remote_error"] = f"{type(exc).__name__}: {exc}"
+            status = _local_commit(handle)
+            if status is not None:
+                card["generation"] = status.generation
         except Exception as exc:  # noqa: BLE001
             card["error"] = f"{type(exc).__name__}: {exc}"
         cards.append(card)
-    try:
-        quota = ctx.cloud().client.user_info()
-    except Exception:  # noqa: BLE001 - optional
-        quota = None
+    quota_state = ctx.quota.snapshot()
     return render(
         request,
         "dashboard.html",
         cards=cards,
         totals=totals,
         latest=latest,
-        quota=quota,
+        quota=quota_state.value,
+        quota_state=quota_state,
         active_jobs=ctx.progress.list(active_only=True),
     )
 
@@ -241,8 +258,22 @@ async def api_running(request: Request):
     return JSONResponse({"jobs": [job.to_dict() for job in ctx.progress.list()]})
 
 
+@router.get("/api/cloud-status")
+def api_cloud_status(request: Request):
+    ctx = context(request)
+    quota = ctx.quota.snapshot()
+    cloud = ctx.settings.cloud115
+    return JSONResponse({
+        "quota": {"state": quota.state, "checked_at": quota.checked_at, "updated_at": quota.updated_at},
+        "requests": ctx.cloud_status(),
+        "limits": {"account_concurrency": cloud.account_concurrency,
+                   "download_concurrency": cloud.download_concurrency,
+                   "api_oss_fifo_concurrency": 1},
+    })
+
+
 @router.get("/api/repos/{repo_id}/status")
-async def api_repo_status(request: Request, repo_id: str):
+def api_repo_status(request: Request, repo_id: str):
     ctx = context(request)
     try:
         handle = ctx.open_repo(repo_id)
@@ -250,7 +281,7 @@ async def api_repo_status(request: Request, repo_id: str):
         return JSONResponse(
             {
                 "repo_id": repo_id,
-                "stats": stats.__dict__,
+                "stats": asdict(stats),
                 "snapshots": [
                     {
                         "snapshot_id": item.snapshot_id,
@@ -271,7 +302,7 @@ async def api_repo_status(request: Request, repo_id: str):
 
 
 @router.get("/tasks", response_class=HTMLResponse)
-async def tasks_page(request: Request):
+def tasks_page(request: Request):
     ctx = context(request)
     rows = []
     for record in ctx.registry.list():
@@ -281,11 +312,8 @@ async def tasks_page(request: Request):
             row["snapshots"] = handle.index.stats().snapshot_count
             recent = handle.ledger.list_tasks(limit=1)
             row["last_task"] = recent[0] if recent else None
-            try:
-                status = ctx.repo_remote(record.repo_id).status()
-                row["remote_points"] = status.recovery_points if status else 0
-            except Exception as exc:  # noqa: BLE001
-                row["error"] = f"{type(exc).__name__}: {exc}"
+            status = _local_commit(handle)
+            row["remote_points"] = status.recovery_points if status else 0
         except Exception as exc:  # noqa: BLE001
             row["error"] = f"{type(exc).__name__}: {exc}"
         rows.append(row)
@@ -293,7 +321,7 @@ async def tasks_page(request: Request):
 
 
 @router.get("/tasks/new", response_class=HTMLResponse)
-async def task_new_page(request: Request):
+def task_new_page(request: Request):
     ctx = context(request)
     zfs_problem = ""
     try:
@@ -313,7 +341,7 @@ async def task_new_page(request: Request):
 
 
 @router.post("/tasks/new", response_class=HTMLResponse)
-async def task_new_submit(
+def task_new_submit(
     request: Request,
     name: str = Form(""),
     dataset: str = Form(...),
@@ -442,14 +470,14 @@ async def task_new_submit(
 
 
 @router.get("/tasks/{repo_id}", response_class=HTMLResponse)
-async def task_detail(request: Request, repo_id: str):
+def task_detail(request: Request, repo_id: str):
     ctx = context(request)
     record = ctx.registry.get(repo_id)
     handle = ctx.open_repo(repo_id)
     remote_status = None
     remote_error = ""
     try:
-        remote_status = ctx.repo_remote(repo_id).status()
+        remote_status = _local_commit(handle)
     except Exception as exc:  # noqa: BLE001
         remote_error = f"{type(exc).__name__}: {exc}"
     zfs_environment = None
@@ -473,7 +501,7 @@ async def task_detail(request: Request, repo_id: str):
 
 
 @router.post("/tasks/{repo_id}/action")
-async def task_action(
+def task_action(
     request: Request,
     repo_id: str,
     action: str = Form(...),
@@ -506,7 +534,7 @@ async def task_action(
 
 
 @router.post("/tasks/{repo_id}/settings")
-async def task_settings(
+def task_settings(
     request: Request,
     repo_id: str,
     schedule_cron: str = Form(""),
@@ -571,7 +599,7 @@ async def task_settings(
 
 
 @router.post("/tasks/{repo_id}/repair")
-async def task_repair(
+def task_repair(
     request: Request, repo_id: str, csrf_token: str = Form("")
 ):
     check_csrf(request, csrf_token)
@@ -589,7 +617,7 @@ async def task_repair(
 
 
 @router.get("/running", response_class=HTMLResponse)
-async def running_page(request: Request):
+def running_page(request: Request):
     ctx = context(request)
     return render(request, "running.html", jobs=ctx.progress.list())
 
@@ -600,7 +628,7 @@ async def running_page(request: Request):
 
 
 @router.get("/snapshots", response_class=HTMLResponse)
-async def snapshots_page(request: Request, repo: str = ""):
+def snapshots_page(request: Request, repo: str = ""):
     ctx = context(request)
     selected = repo or ""
     repos = ctx.registry.list()
@@ -616,12 +644,9 @@ async def snapshots_page(request: Request, repo: str = ""):
             stats = handle.index.stats()
             points = handle.index.list_snapshots()
             gc_candidates = handle.ledger.list_gc_candidates()
-            try:
-                service = ctx.repo_remote(selected)
-                remote_status = service.status()
-                remote_points = service.list_recovery_points()
-            except Exception as exc:  # noqa: BLE001
-                error = f"{type(exc).__name__}: {exc}"
+            remote_status = _local_commit(handle)
+            if remote_status is not None:
+                remote_points = points
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
     return render(
@@ -640,7 +665,7 @@ async def snapshots_page(request: Request, repo: str = ""):
 
 
 @router.get("/snapshots/{repo_id}/browse", response_class=HTMLResponse)
-async def snapshot_browse(
+def snapshot_browse(
     request: Request,
     repo_id: str,
     snapshot_id: str = "",
@@ -692,7 +717,7 @@ async def snapshot_browse(
 
 
 @router.get("/snapshots/{repo_id}/compare", response_class=HTMLResponse)
-async def snapshot_compare(
+def snapshot_compare(
     request: Request,
     repo_id: str,
     left: str = "",
@@ -739,7 +764,7 @@ async def snapshot_compare(
 
 
 @router.post("/snapshots/{repo_id}/retention")
-async def snapshot_retention(
+def snapshot_retention(
     request: Request,
     repo_id: str,
     max_remote_snapshots: str = Form(""),
@@ -765,7 +790,7 @@ async def snapshot_retention(
 
 
 @router.post("/snapshots/{repo_id}/compact")
-async def snapshot_compact(
+def snapshot_compact(
     request: Request,
     repo_id: str,
     max_remote_snapshots: str = Form(""),
@@ -791,7 +816,7 @@ async def snapshot_compact(
 
 
 @router.post("/snapshots/{repo_id}/gc")
-async def snapshot_gc(
+def snapshot_gc(
     request: Request, repo_id: str, csrf_token: str = Form("")
 ):
     check_csrf(request, csrf_token)
@@ -803,7 +828,7 @@ async def snapshot_gc(
 
 
 @router.post("/snapshots/{repo_id}/cleanup-history")
-async def snapshot_cleanup_history(
+def snapshot_cleanup_history(
     request: Request,
     repo_id: str,
     confirm: str = Form(""),
@@ -823,7 +848,7 @@ async def snapshot_cleanup_history(
 
 
 @router.post("/snapshots/{repo_id}/verify")
-async def snapshot_verify(
+def snapshot_verify(
     request: Request, repo_id: str, csrf_token: str = Form("")
 ):
     check_csrf(request, csrf_token)
@@ -840,7 +865,7 @@ async def snapshot_verify(
 
 
 @router.get("/restore", response_class=HTMLResponse)
-async def restore_page(
+def restore_page(
     request: Request,
     repo: str = "",
     snapshot: str = "",
@@ -893,7 +918,7 @@ async def restore_page(
 
 
 @router.post("/restore/control")
-async def restore_control(
+def restore_control(
     request: Request,
     repo: str = Form(...),
     action: str = Form(...),
@@ -910,7 +935,7 @@ async def restore_control(
 
 
 @router.post("/restore/run")
-async def restore_run(
+def restore_run(
     request: Request,
     repo: str = Form(...),
     snapshot: str = Form(...),
@@ -945,7 +970,7 @@ async def restore_run(
 
 
 @router.get("/restore/download")
-async def restore_download(
+def restore_download(
     request: Request, repo: str, snapshot: str, path: str
 ):
     ctx = context(request)
@@ -1006,7 +1031,7 @@ async def restore_download(
 
 
 @router.get("/storage", response_class=HTMLResponse)
-async def storage_page(request: Request, repo: str = ""):
+def storage_page(request: Request, repo: str = ""):
     ctx = context(request)
     rows = []
     for record in ctx.registry.list():
@@ -1016,18 +1041,11 @@ async def storage_page(request: Request, repo: str = ""):
             row["stats"] = handle.index.stats()
             row["objects"] = handle.index.list_objects(limit=10)
             row["gc"] = handle.ledger.list_gc_candidates()
-            try:
-                row["catalog"] = ctx.repo_remote(record.repo_id).status()
-            except Exception as exc:  # noqa: BLE001
-                row["catalog_error"] = f"{type(exc).__name__}: {exc}"
+            row["catalog"] = _local_commit(handle)
         except Exception as exc:  # noqa: BLE001
             row["error"] = f"{type(exc).__name__}: {exc}"
         rows.append(row)
-    quota = None
-    try:
-        quota = ctx.cloud().client.user_info()
-    except Exception:  # noqa: BLE001
-        quota = None
+    quota_state = ctx.quota.snapshot()
     disk = None
     try:
         usage = shutil.disk_usage(request.state.settings.paths.data_dir)
@@ -1042,7 +1060,8 @@ async def storage_page(request: Request, repo: str = ""):
         request,
         "storage.html",
         rows=rows,
-        quota=quota,
+        quota=quota_state.value,
+        quota_state=quota_state,
         disk=disk,
         selected=repo,
         job=ctx.job_for_repo(repo) if repo else None,
@@ -1055,7 +1074,7 @@ async def storage_page(request: Request, repo: str = ""):
 
 
 @router.get("/settings", response_class=HTMLResponse)
-async def settings_page(request: Request):
+def settings_page(request: Request):
     ctx = context(request)
     settings = ctx.effective_settings()
     tokens = None
@@ -1081,7 +1100,7 @@ async def settings_page(request: Request):
 
 
 @router.post("/settings/115")
-async def settings_115(
+def settings_115(
     request: Request,
     app_id: str = Form(...),
     app_secret: str = Form(""),
@@ -1103,7 +1122,7 @@ async def settings_115(
 
 
 @router.get("/settings/115/authorize")
-async def settings_115_authorize(request: Request):
+def settings_115_authorize(request: Request):
     ctx = context(request)
     settings = ctx.effective_settings()
     from app.cloud115.token import TokenManager
@@ -1126,7 +1145,7 @@ async def settings_115_authorize(request: Request):
 
 
 @router.get("/settings/115/callback")
-async def settings_115_callback(
+def settings_115_callback(
     request: Request,
     code: str = "",
     state: str = "",
@@ -1143,6 +1162,7 @@ async def settings_115_callback(
         manager.exchange_code(code, state=state, expected_state=expected)
     finally:
         manager.close()
+    ctx.quota.invalidate()
     ctx.audit.record(
         "settings.115.authorize", client_ip=client_ip(request), result="ok"
     )
@@ -1152,7 +1172,7 @@ async def settings_115_callback(
 
 
 @router.post("/settings/115/import")
-async def settings_115_import(
+def settings_115_import(
     request: Request,
     access_token: str = Form(""),
     refresh_token: str = Form(""),
@@ -1184,6 +1204,7 @@ async def settings_115_import(
         )
     finally:
         manager.close()
+    ctx.quota.invalidate()
     ctx.audit.record(
         "settings.115.import",
         client_ip=client_ip(request),
@@ -1193,23 +1214,17 @@ async def settings_115_import(
 
 
 @router.post("/settings/115/refresh")
-async def settings_115_refresh(request: Request, csrf_token: str = Form("")):
+def settings_115_refresh(request: Request, csrf_token: str = Form("")):
     check_csrf(request, csrf_token)
     ctx = context(request)
-    settings = ctx.effective_settings()
-    from app.cloud115.token import TokenManager
-
-    manager = TokenManager(settings.cloud115)
-    try:
-        manager.refresh(force=True)
-    finally:
-        manager.close()
+    ctx.refresh_115_token()
+    ctx.quota.invalidate()
     ctx.audit.record("settings.115.refresh", client_ip=client_ip(request))
     return RedirectResponse("/settings?msg=token+refreshed", status_code=303)
 
 
 @router.post("/settings/retention")
-async def settings_retention(
+def settings_retention(
     request: Request,
     max_remote_snapshots: str = Form(""),
     rollback_window_seconds: int = Form(604800),
@@ -1236,7 +1251,7 @@ async def settings_retention(
 
 
 @router.post("/settings/reconcile-all")
-async def settings_reconcile_all(
+def settings_reconcile_all(
     request: Request,
     confirm: str = Form(""),
     csrf_token: str = Form(""),
@@ -1252,7 +1267,7 @@ async def settings_reconcile_all(
 
 
 @router.post("/settings/web")
-async def settings_web(
+def settings_web(
     request: Request,
     session_cookie: str = Form("nasb_session"),
     session_ttl_seconds: int = Form(43200),
@@ -1291,7 +1306,7 @@ async def settings_web(
 
 
 @router.post("/settings/runtime")
-async def settings_runtime(
+def settings_runtime(
     request: Request,
     buffer_bytes: int = Form(4 * 1024 * 1024),
     upload_queue_max_items: int = Form(64),
@@ -1327,7 +1342,7 @@ async def settings_runtime(
 
 
 @router.post("/settings/smtp")
-async def settings_smtp(
+def settings_smtp(
     request: Request,
     smtp_enabled: str = Form(""),
     smtp_host: str = Form(""),
@@ -1364,7 +1379,7 @@ async def settings_smtp(
 
 
 @router.post("/settings/smtp/test")
-async def settings_smtp_test(request: Request, csrf_token: str = Form("")):
+def settings_smtp_test(request: Request, csrf_token: str = Form("")):
     check_csrf(request, csrf_token)
     ctx = context(request)
     if not ctx.alerts.send_test():
@@ -1374,7 +1389,7 @@ async def settings_smtp_test(request: Request, csrf_token: str = Form("")):
 
 
 @router.post("/settings/alerts")
-async def settings_alerts(
+def settings_alerts(
     request: Request, webhook_url: str = Form(""), csrf_token: str = Form("")
 ):
     check_csrf(request, csrf_token)
@@ -1386,7 +1401,7 @@ async def settings_alerts(
 
 
 @router.post("/settings/dataset-key")
-async def settings_dataset_key(
+def settings_dataset_key(
     request: Request,
     dataset: str = Form(""),
     key_hex: str = Form(""),
@@ -1408,7 +1423,7 @@ async def settings_dataset_key(
 
 
 @router.post("/settings/password")
-async def settings_password(
+def settings_password(
     request: Request,
     current_password: str = Form(...),
     new_password: str = Form(...),
@@ -1431,13 +1446,13 @@ async def settings_password(
 
 
 @router.get("/audit", response_class=HTMLResponse)
-async def audit_page(request: Request, limit: int = 300):
+def audit_page(request: Request, limit: int = 300):
     entries = request.app.state.audit.tail(limit)
     return render(request, "audit.html", entries=entries)
 
 
 @router.get("/alerts", response_class=HTMLResponse)
-async def alerts_page(request: Request, limit: int = 200):
+def alerts_page(request: Request, limit: int = 200):
     ctx = context(request)
     return render(request, "alerts.html", alerts=ctx.alerts.tail(limit))
 

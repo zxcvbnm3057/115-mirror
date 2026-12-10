@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}告警 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>告警</h1><p class="muted">需人工介入的事件写入独立告警日志；配置 Webhook 后会异步推送。</p></div></div>
+<div class="page-head"><div><h1>告警</h1><p class="muted">查看需要关注的备份和维护事件。可在<a href="/settings">设置</a>中配置告警推送与邮件通知。</p></div></div>
 <section class="panel">
   <div class="table-wrap"><table>
     <thead><tr><th>时间</th><th>事件</th><th>级别</th><th>仓库</th><th>信息</th><th>详情</th></tr></thead>
@@ -12,7 +12,7 @@
       <td><span class="badge {{ a.severity | lower }}">{{ a.severity }}</span></td>
       <td>{{ a.repo_id }}</td><td>{{ a.message }}</td>
       <td class="tiny"><code>{{ a.details | tojson }}</code></td>
-    </tr>{% else %}<tr><td colspan="6" class="muted">暂无告警。</td></tr>{% endfor %}
+    </tr>{% else %}<tr><td colspan="6" class="muted">暂无告警记录。出现需要关注的事件时会在这里显示。</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>

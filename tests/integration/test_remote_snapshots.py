@@ -16,7 +16,7 @@ from app.database.index import (
 )
 from app.database.ledger import GcCandidate, LedgerStore
 from app.database.manager import Database
-from app.errors import BlockedError, IntegrityError
+from app.errors import BlockedError, IntegrityError, RateLimitedError
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
 from app.snapshot.remote import RemoteSnapshotService
@@ -689,4 +689,31 @@ def test_gc_waits_if_known_historical_catalog_is_omitted_from_listing(tmp_path, 
         item for item in listing(pid) if item.file_id != older.info.file_id
     ])
     assert service.collect_garbage().waiting > 0
+    assert ledger.get_gc_candidate("catalog:1").state == "CHECKING"
+    assert older.info.file_id in storage.nodes
     assert older.catalog.sqlite_backup.remote_file_id in storage.nodes
+    monkeypatch.setattr(storage, "list_folder", listing)
+    assert service.collect_garbage().waiting > 0
+    assert ledger.get_gc_candidate("catalog:1").state == "WAIT_DELETE_CONFIRMATION"
+
+
+def test_catalog_upload_rate_limit_defers_reconciliation(tmp_path, monkeypatch):
+    storage, _, index, ledger, layout, service = make_env(tmp_path)
+    snapshot(index, sid="s1", order=1, parent=None, kind="BASE", entries=[])
+    upload = storage.upload_bytes
+
+    def throttled(parent_id, *args, **kwargs):
+        if parent_id == layout.catalogs_id:
+            raise RateLimitedError("simulated cooldown", retry_after=90)
+        return upload(parent_id, *args, **kwargs)
+
+    def no_reconciliation(**kwargs):
+        pytest.fail("must not reconcile through the rate-limited cloud client immediately")
+
+    monkeypatch.setattr(storage, "upload_bytes", throttled)
+    monkeypatch.setattr(service, "_reconcile_catalog_upload", no_reconciliation)
+    with pytest.raises(RateLimitedError) as error:
+        service.publish_snapshot("s1")
+    assert error.value.retry_after == 90
+    assert ledger.commit_by_generation(1).publish_state == "UNCERTAIN"
+    assert storage.list_folder(layout.catalogs_id) == []

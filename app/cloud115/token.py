@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from app.cloud115.scheduler import RetryPolicy, parse_retry_after
 from app.config import Cloud115Settings
 from app.errors import (
     AuthRequiredError,
@@ -41,7 +42,7 @@ from app.utils.redact import redact
 logger = logging.getLogger(__name__)
 
 TERMINAL_AUTH_CODES = frozenset({40140116, 40140119, 40140120, 40140137})
-TRANSIENT_AUTH_CODES = frozenset({40110000, 40140117, 40140121})
+TRANSIENT_AUTH_CODES = frozenset({40110000, 40140121})
 ACCESS_TOKEN_INVALID_CODES = frozenset({40140125, 40140126})
 
 TOKEN_FORMAT_VERSION = 1
@@ -179,6 +180,8 @@ class TokenManager:
         )
         self._clock = clock
         self._sleep = sleep
+        self._rate_policy = RetryPolicy.for_cloud_settings(settings)
+        self._passport_limit: tuple[float, RateLimitedError] | None = None
         self._refresh_margin = max(0.0, refresh_margin_seconds)
         self._min_refresh_interval = max(0.0, min_refresh_interval_seconds)
         self._lock = threading.RLock()
@@ -251,20 +254,32 @@ class TokenManager:
         return tokens
 
     # ---------------------------------------------------------------- refresh
-    def get_access_token(self, *, force_refresh: bool = False) -> str:
+    def get_access_token(self, *, force_refresh: bool = False, fresh_only: bool = False) -> str:
+        if fresh_only:
+            # Low-priority reads must not wait for a concurrent refresh or
+            # acquire the inter-process refresh lock themselves.
+            if not self._lock.acquire(blocking=False):
+                raise TransientUpstreamError("115 authorization is busy")
+            try:
+                return self._get_access_token(force_refresh=False, fresh_only=True)
+            finally:
+                self._lock.release()
         with self._lock:
-            tokens = self.store.load()
-            if tokens is None or not tokens.access_token:
-                raise AuthRequiredError("115 is not authorized; run the OAuth flow")
-            if tokens.auth_required:
-                raise AuthRequiredError(
-                    tokens.last_error or "115 authorization must be renewed"
-                )
-            if force_refresh or tokens.is_expired(
-                margin_seconds=self._refresh_margin, now=self._clock()
-            ):
-                tokens = self.refresh()
-            return tokens.access_token
+            return self._get_access_token(force_refresh=force_refresh, fresh_only=False)
+
+    def _get_access_token(self, *, force_refresh: bool, fresh_only: bool) -> str:
+        tokens = self.store.load()
+        if tokens is None or not tokens.access_token:
+            raise AuthRequiredError("115 is not authorized; run the OAuth flow")
+        if tokens.auth_required:
+            raise AuthRequiredError(tokens.last_error or "115 authorization must be renewed")
+        if force_refresh or tokens.is_expired(
+            margin_seconds=self._refresh_margin, now=self._clock()
+        ):
+            if fresh_only:
+                raise TransientUpstreamError("115 access token needs refresh")
+            tokens = self.refresh()
+        return tokens.access_token
 
     def refresh(self, *, force: bool = False) -> TokenSet:
         # The documented /open/refreshToken endpoint only needs the refresh
@@ -289,6 +304,7 @@ class TokenManager:
                 raise RateLimitedError(
                     "115 refresh rate limit (60s) is still active",
                     retry_after=max(1.0, self._min_refresh_interval - since_last),
+                    details={"endpoint": "/open/refreshToken"},
                 )
             response = self._post_urlencoded(
                 "/open/refreshToken", {"refresh_token": current.refresh_token}
@@ -398,8 +414,6 @@ class TokenManager:
                     f"115 refresh token is no longer valid ({code}); re-authorize",
                     upstream_code=code,
                 )
-            if code == 40140117:
-                raise RateLimitedError(message, retry_after=60.0, upstream_code=code)
             if code in TRANSIENT_AUTH_CODES or response.status_code >= 500:
                 raise TransientUpstreamError(
                     message, upstream_code=code, retryable=True
@@ -415,6 +429,20 @@ class TokenManager:
         return data
 
     def _post_urlencoded(
+        self, path: str, data: dict[str, Any]
+    ) -> httpx.Response:
+        with self._lock:
+            if self._passport_limit is not None:
+                until, limit = self._passport_limit
+                remaining = until - time.monotonic()
+                if remaining > 0:
+                    raise RateLimitedError(
+                        "115 passport cooldown is active", retry_after=remaining,
+                        upstream_code=limit.upstream_code, details=dict(limit.details),
+                    )
+            return self._send_urlencoded(path, data)
+
+    def _send_urlencoded(
         self, path: str, data: dict[str, Any]
     ) -> httpx.Response:
         url = f"{self.settings.passport_base}{path}"
@@ -437,12 +465,28 @@ class TokenManager:
                     )
                 )
                 continue
-            if response.status_code == 429:
-                retry_after = _retry_after(response, self.settings.backoff_base_seconds)
-                if attempt >= self.settings.max_retries:
-                    raise RateLimitedError("115 passport rate limited", retry_after=retry_after)
-                self._sleep(retry_after)
-                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            code = _int_code(payload.get("code")) if isinstance(payload, dict) else None
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            if (
+                response.status_code == 429 or code == 40140117
+                or response.status_code == 503 and retry_after is not None
+            ):
+                if code == 40140117:
+                    retry_after = max(60.0, retry_after or 0.0)
+                delay = self._rate_policy.delay(0, retry_after=retry_after)
+                limit = RateLimitedError(
+                    "115 passport rate limited", retry_after=delay,
+                    upstream_code=code if code == 40140117 else response.status_code,
+                    details={"endpoint": path, "upstream_status": response.status_code},
+                )
+                self._passport_limit = (time.monotonic() + delay, limit)
+                # The Open API caller may hold the shared FIFO slot. Return the
+                # cooldown instead of sleeping/retrying while keeping that slot.
+                raise limit
             if response.status_code >= 500:
                 last_error = UpstreamError(
                     f"115 passport HTTP {response.status_code}",
@@ -459,8 +503,6 @@ class TokenManager:
                 )
                 continue
             return response
-        if isinstance(last_error, RateLimitedError):
-            raise last_error
         raise TransientUpstreamError(
             f"115 passport request failed: {type(last_error).__name__}"
         )
@@ -471,14 +513,6 @@ def _int_code(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def _retry_after(response: httpx.Response, default: float) -> float:
-    raw = response.headers.get("Retry-After", "")
-    try:
-        return max(0.0, float(raw))
-    except (TypeError, ValueError):
-        return max(1.0, default)
 
 
 def redact_tokens(payload: Any) -> Any:

@@ -8,10 +8,12 @@ import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from app import __version__
 from app.config import Settings, load_settings
@@ -72,16 +74,18 @@ def create_app(
     web_dir = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(web_dir / "templates"))
     _install_template_helpers(templates)
+    progress_limiter = CapacityLimiter(4)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        context.quota.start()
         if effective.web.scheduler_enabled:
             scheduler.start()
         try:
             yield
         finally:
-            scheduler.stop()
-            context.close()
+            await run_in_threadpool(scheduler.stop)
+            await run_in_threadpool(context.close)
 
     fastapi_kwargs = dict(
         title="NAS 115 Backup Console",
@@ -111,10 +115,8 @@ def create_app(
 
     app.mount("/static", StaticFiles(directory=str(web_dir / "static")), name="static")
 
-    @app.middleware("http")
-    async def gate(request: Request, call_next):
-        ctx: AppContext = request.app.state.context
-        current = ctx.effective_settings()
+    def load_session(request: Request):
+        current = context.effective_settings()
         auth.configure(
             session_ttl_seconds=current.web.session_ttl_seconds,
             max_login_attempts=current.web.login_max_attempts,
@@ -124,6 +126,20 @@ def create_app(
         cookie_name = current.web.session_cookie or SESSION_COOKIE_DEFAULT
         token = request.cookies.get(cookie_name, "")
         session = auth.get_session(token) if token else None
+        return current, session, auth.has_admin()
+
+    @app.middleware("http")
+    async def gate(request: Request, call_next):
+        path = request.url.path
+        if path == "/healthz":
+            return await call_next(request)
+        if path == "/api/running":
+            # Keep progress available even when all regular worker slots are occupied.
+            current, session, has_admin = await to_thread.run_sync(
+                load_session, request, limiter=progress_limiter,
+            )
+        else:
+            current, session, has_admin = await run_in_threadpool(load_session, request)
         request.state.session = session
         request.state.settings = current
         request.state.client_ip = _client_ip(request, current.web.trust_proxy_headers)
@@ -137,8 +153,6 @@ def create_app(
             csrf_cookie = session.csrf_token
         request.state.csrf = csrf_cookie
 
-        path = request.url.path
-        has_admin = auth.has_admin()
         if not has_admin and path not in PUBLIC_PATHS and not path.startswith("/static"):
             return RedirectResponse("/setup", status_code=303)
         if has_admin and path == "/setup":

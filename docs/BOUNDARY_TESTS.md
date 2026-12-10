@@ -9,7 +9,7 @@ python -m pip install -e '.[test]'
 env -u NASB_REAL_115 python -m pytest -q
 ```
 
-默认使用 fake 115 和 Mock ZFS，不访问真实账号或宿主池。整理前最近一轮本地全量结果是 **315 项通过**；不是本次文档整理重新执行的结果。
+默认使用 fake 115 和 Mock ZFS，不访问真实账号或宿主池。
 
 | 边界 | 现有测试入口 | 应验证的行为 |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ env -u NASB_REAL_115 python -m pytest -q
 | 备份、恢复和失败后重启 | [`test_backup_restore.py`](../tests/integration/test_backup_restore.py)、[`test_kill9_backup.py`](../tests/integration/test_kill9_backup.py) | 校验文件还原；中断后对账，不重复提交已完成代次 |
 | 恢复落位 | [`test_restore_safety.py`](../tests/unit/test_restore_safety.py) | 限制目标路径；冲突不覆盖；校验失败保留旧文件 |
 | 远端完整性和回收 | [`test_remote_snapshots.py`](../tests/integration/test_remote_snapshots.py)、[`test_cloud115.py`](../tests/unit/test_cloud115.py) | 核验 catalog 版本、提交与退休记录，保护活动引用，拒绝不完整分页或身份不符 |
+| 115 限流和管理页 | [`test_web_console.py`](../tests/integration/test_web_console.py)、[`test_scheduler.py`](../tests/unit/test_scheduler.py)、[`test_cloud115.py`](../tests/unit/test_cloud115.py) | 容量刷新卡住时页面、健康检查和进度仍可用；页面不额外访问 115；退避覆盖后续队列，保留最后一次成功容量 |
 
 ## 目标宿主验收（本地回归不能替代）
 
