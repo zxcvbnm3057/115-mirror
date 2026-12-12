@@ -403,6 +403,19 @@ class RuntimeStore:
             keys[dataset] = base64.b64encode(nonce + sealed).decode("ascii")
             write_json(self._dataset_keys_path, {"version": 1, "keys": keys}, mode=0o600)
 
+    def delete_dataset_key(self, dataset: str) -> bool:
+        """Remove the sealed key for one dataset; return whether it existed."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,254}", dataset):
+            raise ValidationError("dataset name is invalid")
+        lock_path = self._dataset_keys_path.with_suffix(".json.lock")
+        with self._lock, FileLock(lock_path, timeout=10):
+            keys = self._read_dataset_keys()
+            if dataset not in keys:
+                return False
+            keys.pop(dataset)
+            write_json(self._dataset_keys_path, {"version": 1, "keys": keys}, mode=0o600)
+            return True
+
     def _local_secret(self, *, create: bool = True) -> bytes:
         path = self.path.parent / "local-key"
         try:

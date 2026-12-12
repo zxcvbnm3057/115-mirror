@@ -305,9 +305,15 @@ def test_create_task_with_mock_zfs(tmp_path):
     root_id = storage.add_folder("task-root")
     settings = settings_for(tmp_path, zfs=True)
     app = create_app(settings=settings, storage_override=storage)
+    key = "ab" * 32
     with TestClient(app) as client:
         setup_admin(client)
         page = client.get("/tasks/new")
+        assert page.status_code == 200
+        assert '<select name="dataset"' in page.text
+        assert "tank/web" in page.text
+        assert "subdir-breadcrumb" in page.text
+        assert "logical_block_max_unit" in page.text
         csrf = extract_csrf(page.text)
         response = client.post(
             "/tasks/new",
@@ -317,10 +323,18 @@ def test_create_task_with_mock_zfs(tmp_path):
                 "source_subdir": "photos",
                 "remote_root_id": root_id,
                 "schedule_cron": "0 3 * * *",
-                "schedule_utc_offset_minutes": 480,
+                "schedule_utc_offset_minutes": "480",
                 "max_remote_snapshots": "3",
                 "full_hash_interval_days": "14",
                 "concurrency": "2",
+                "logical_block_max_bytes": "128",
+                "logical_block_max_unit": "MiB",
+                "split_jitter_ratio": "0.15",
+                "small_file_max_bytes": "512",
+                "small_file_max_unit": "KiB",
+                "pack_jitter_ratio": "0.25",
+                "dataset_key": key,
+                "dataset_key_confirm": "yes",
                 "csrf_token": csrf,
             },
             follow_redirects=False,
@@ -333,10 +347,105 @@ def test_create_task_with_mock_zfs(tmp_path):
         assert record.dataset == "tank/web"
         assert record.source_dataset_guid
         assert record.max_remote_snapshots == 3
+        assert record.schedule_utc_offset_minutes == 480
+        assert record.full_hash_interval_days == 14
+        runtime = app.state.context.runtime
+        assert runtime.dataset_key("tank/web") == bytes.fromhex(key)
+        handle = app.state.context.open_repo(repo_id)
+        assert handle.ledger.get_config("logical_block_max_bytes") == 128 * 1024 * 1024
+        assert handle.ledger.get_config("small_file_max_bytes") == 512 * 1024
+        assert handle.ledger.get_config("split_jitter_ratio") == 0.15
+        assert handle.ledger.get_config("pack_jitter_ratio") == 0.25
         detail = client.get(location)
         assert detail.status_code == 200 and "web task" in detail.text
+        settings_page = client.get("/settings")
+        assert "数据集加密密钥</h2>" not in settings_page.text
         audit = (settings.paths.log_dir / "audit.jsonl").read_text()
         assert "task.create" in audit
+        assert key not in audit
+
+
+def test_task_subdir_browser_api(tmp_path):
+    storage = InMemoryObjectStorage()
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/api/zfs/subdirs", params={"dataset": "tank/web", "path": ""})
+        assert page.status_code == 200, page.text
+        payload = page.json()
+        assert payload["dataset"] == "tank/web"
+        assert payload["path"] == ""
+        assert isinstance(payload["entries"], list)
+        bad = client.get("/api/zfs/subdirs", params={"dataset": "tank/web", "path": "../escape"})
+        assert bad.status_code >= 400
+
+
+def test_task_creation_requires_key_for_new_dataset(tmp_path):
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("task-root")
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/tasks/new")
+        csrf = extract_csrf(page.text)
+        response = client.post(
+            "/tasks/new",
+            data={
+                "dataset": "tank/web",
+                "remote_root_id": root_id,
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 200
+        assert "加密密钥" in response.text
+        assert app.state.registry.list() == []
+
+
+def test_deleting_task_removes_saved_dataset_key(tmp_path):
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("task-root")
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    key = "cd" * 32
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/tasks/new")
+        csrf = extract_csrf(page.text)
+        created = client.post(
+            "/tasks/new",
+            data={
+                "name": "delete-key task",
+                "dataset": "tank/web",
+                "remote_root_id": root_id,
+                "dataset_key": key,
+                "dataset_key_confirm": "yes",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert created.status_code == 303
+        repo_id = created.headers["location"].split("?")[0].rsplit("/", 1)[1]
+        runtime = app.state.context.runtime
+        assert runtime.dataset_key("tank/web") == bytes.fromhex(key)
+        retired = client.post(
+            f"/tasks/{repo_id}/action",
+            data={"action": "retire", "confirm": "yes", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert retired.status_code == 303
+        detail = client.get(f"/tasks/{repo_id}")
+        csrf = extract_csrf(detail.text)
+        deleted = client.post(
+            f"/tasks/{repo_id}/delete",
+            data={"confirm": "yes", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert deleted.status_code == 303
+        assert runtime.dataset_key("tank/web") is None
+        assert app.state.registry.list() == []
 
 
 def test_web_backup_trigger_runs_executable_engine(tmp_path):
@@ -455,26 +564,15 @@ def test_runtime_settings_are_editable_in_console(web):
     assert imported.expires_at > 0
 
 
-def test_dataset_key_settings_do_not_disclose_key(web):
+def test_dataset_key_setup_moved_to_new_task_page(web):
     client = web["client"]
-    page = client.get("/settings")
-    csrf = extract_csrf(page.text)
+    settings_page = client.get("/settings")
+    assert "/settings/dataset-key" not in settings_page.text
+    assert "数据集加密密钥</h2>" not in settings_page.text
+    page = client.get("/tasks/new")
+    assert 'name="dataset_key"' in page.text
     key = "ab" * 32
-    path = "/settings/dataset-key"
-    data = {"dataset": "tank/keys", "key_hex": key, "csrf_token": csrf}
-    denied = client.post(path, data=data, follow_redirects=False)
-    assert denied.status_code == 303 and "err=" in denied.headers["location"]
-    data["confirm"] = "yes"
-    assert client.post(path, data=data, follow_redirects=False).status_code == 303
-    runtime = web["app"].state.context.runtime
-    assert runtime.dataset_key("tank/keys") == bytes.fromhex(key)
-    assert runtime.dataset_key("tank/other") is None
-    data["key_hex"] = "cd" * 32
-    denied = client.post(path, data=data, follow_redirects=False)
-    assert denied.status_code == 303 and "err=" in denied.headers["location"]
-    page = client.get("/settings")
-    assert "tank/keys" in page.text and key not in page.text
-    assert key not in (web["app"].state.context.settings.paths.log_dir / "audit.jsonl").read_text()
+    assert key not in page.text
 
 
 def test_monitor_api_bearer_token_and_readonly_payload(tmp_path):

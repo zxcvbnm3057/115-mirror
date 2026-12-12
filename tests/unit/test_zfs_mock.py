@@ -14,6 +14,7 @@ from app.snapshot import (
     ZfsCommandError,
     ZfsDiffParseError,
     ZfsDiffType,
+    ZfsPathError,
     escape_zfs_path,
     parse_zfs_diff,
 )
@@ -326,4 +327,21 @@ def test_mock_invalid_snapshot_names_fail_cleanly(tmp_path: Path) -> None:
         assert result.returncode != 0
     with pytest.raises(ValidationError):
         make_adapter(runner, tmp_path).create_snapshot("a/b")
+    runner.cleanup()
+
+
+def test_list_datasets_and_live_subdirectories(tmp_path: Path) -> None:
+    runner = make_runner(tmp_path)
+    runner.set_dataset("tank/other", mountpoint=tmp_path / "other")
+    adapter = make_adapter(runner, tmp_path)
+    assert adapter.list_datasets() == ["tank/data", "tank/other"]
+    root = Path(adapter.dataset_mount_path())
+    (root / "photos" / "2026").mkdir(parents=True)
+    (root / "readme.txt").write_text("file, not a directory")
+    (root / "linked").symlink_to(root / "photos")
+    assert adapter.list_subdirectories() == ["photos"]
+    nested = adapter.dataset_mount_path(subdir="photos")
+    assert nested == root / "photos"
+    with pytest.raises(ZfsPathError):
+        adapter.dataset_mount_path(subdir="../escape")
     runner.cleanup()

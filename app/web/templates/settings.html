@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}设置 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>设置</h1><p class="muted">管理 115 授权、管理员账户、加密密钥和通知。敏感操作会记录在审计日志中。</p></div></div>
+<div class="page-head"><div><h1>设置</h1><p class="muted">管理 115 授权、管理员账户、运行配置和通知。数据集加密密钥在新建备份任务时配置。敏感操作会记录在审计日志中。</p></div></div>
 <div class="two-col">
 <section class="panel">
   <h2>115 开放平台授权</h2>
@@ -56,24 +56,6 @@
   </form>
 </section>
 </div>
-
-<section class="panel">
-  <h2>数据集加密密钥</h2>
-  <p class="muted small">每个数据集使用独立密钥。保存后不能更改、清除或从此页面导出；缺少原密钥时，无法解密已备份的数据。</p>
-  <details class="form-help">
-    <summary><span aria-hidden="true">ⓘ</span> 如何生成和保管密钥？</summary>
-    <p>使用密码管理器或 <code>openssl rand -hex 32</code> 生成 32 字节密钥（64 个十六进制字符）。在 NAS 和 115 之外安全保存密钥和 115 仓库文件夹 ID，以便 NAS 损坏时恢复备份。</p>
-  </details>
-  {% if dataset_keys %}<p>已配置密钥的数据集：{% for dataset in dataset_keys %}<code>{{ dataset }}</code>{{ '、' if not loop.last else '' }}{% endfor %}</p>{% else %}<p class="muted">尚未为任何数据集配置密钥。</p>{% endif %}
-  <form method="post" action="/settings/dataset-key" class="stack compact" data-confirm="数据集密钥保存后不可更改；确认继续？">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label>ZFS 数据集<input name="dataset" list="dataset-options" placeholder="pool/dataset" required></label>
-    <datalist id="dataset-options">{% for dataset in datasets if dataset not in dataset_keys %}<option value="{{ dataset }}">{% endfor %}</datalist>
-    <label>密钥（64 个十六进制字符）<input type="password" name="key_hex" minlength="64" maxlength="64" pattern="[0-9A-Fa-f]{64}" autocomplete="off" required></label>
-    <label class="check"><input type="checkbox" name="confirm" value="yes" required> 我已在 NAS 和 115 之外备份此密钥，确认保存</label>
-    <button class="primary" type="submit">保存密钥</button>
-  </form>
-</section>
 
 <section class="panel">
   <h2>核对所有备份仓库</h2>

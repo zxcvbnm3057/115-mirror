@@ -102,3 +102,14 @@ def test_cli_configures_key_without_repository_or_secret_output(tmp_path, monkey
     assert cli.main(["keys", "status", "--dataset", "tank/two"]) == 0
     assert capsys.readouterr().out.strip() == "not configured"
     assert not (paths.state_dir / "repositories.json").exists()
+
+
+def test_delete_dataset_key_removes_only_the_requested_dataset(tmp_path):
+    store = RuntimeStore(tmp_path / "runtime.json")
+    store.save_dataset_key("tank/first", FIRST)
+    store.save_dataset_key("tank/second", SECOND)
+    assert store.delete_dataset_key("tank/first") is True
+    assert store.dataset_key("tank/first") is None
+    assert store.dataset_key("tank/second") == bytes.fromhex(SECOND)
+    assert store.delete_dataset_key("tank/first") is False
+    assert store.configured_datasets() == {"tank/second"}

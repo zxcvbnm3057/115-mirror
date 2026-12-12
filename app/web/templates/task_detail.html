@@ -86,12 +86,38 @@
         <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes"> 启用小文件合包</label>
       </div>
       <div class="grid2">
-        <label>逻辑块大小上限（字节，0 表示不修改）<input type="number" min="0" name="logical_block_max_bytes" value="0"></label>
-        <label>合包的小文件大小上限（密文字节，0 表示不修改）<input type="number" min="0" name="small_file_max_bytes" value="0"></label>
+        <div class="form-field">
+          <label>分片大小上限
+            <span class="unit-row">
+              <input type="number" min="0" name="logical_block_max_bytes" value="{{ block_size[0] }}" placeholder="{{ block_size[0] }}" data-hint="{{ block_size[0] }}" aria-describedby="edit-task-split-help">
+              <select name="logical_block_max_unit" aria-label="分片大小单位">
+                {% for unit in size_units %}<option value="{{ unit }}" {% if unit == block_size[1] %}selected{% endif %}>{{ unit }}</option>{% endfor %}
+              </select>
+            </span>
+          </label>
+          <p class="field-help" id="edit-task-split-help">留空或 0 表示不修改当前分片大小。</p>
+        </div>
+        <div class="form-field">
+          <label>分片字节浮动比例<input type="number" min="0" max="0.95" step="0.05" name="split_jitter_ratio" value="{{ '%.2f'|format(split_jitter) }}" placeholder="{{ '%.2f'|format(split_jitter) }}" data-hint="{{ '%.2f'|format(split_jitter) }}"></label>
+          <p class="field-help">0 表示固定大小；0.2 表示 80%–120% 随机。</p>
+        </div>
       </div>
-      <div class="form-field">
-        <label>块/包大小浮动比例（0.2 = 80%–120%）<input type="number" min="0" max="0.95" step="0.05" name="block_size_jitter_ratio" value="{{ '%.2f'|format(block_jitter) }}"></label>
-        <p class="field-help">0 表示固定大小；0.2 表示在基准大小的 80%–120% 之间均匀随机。</p>
+      <div class="grid2">
+        <div class="form-field">
+          <label>合包的小文件大小上限
+            <span class="unit-row">
+              <input type="number" min="0" name="small_file_max_bytes" value="{{ small_size[0] }}" placeholder="{{ small_size[0] }}" data-hint="{{ small_size[0] }}" aria-describedby="edit-task-pack-help">
+              <select name="small_file_max_unit" aria-label="合包大小单位">
+                {% for unit in size_units %}<option value="{{ unit }}" {% if unit == small_size[1] %}selected{% endif %}>{{ unit }}</option>{% endfor %}
+              </select>
+            </span>
+          </label>
+          <p class="field-help" id="edit-task-pack-help">留空或 0 表示不修改当前合包上限。</p>
+        </div>
+        <div class="form-field">
+          <label>合包字节浮动比例<input type="number" min="0" max="0.95" step="0.05" name="pack_jitter_ratio" value="{{ '%.2f'|format(pack_jitter) }}" placeholder="{{ '%.2f'|format(pack_jitter) }}" data-hint="{{ '%.2f'|format(pack_jitter) }}"></label>
+          <p class="field-help">0 表示固定目标大小；0.2 表示 80%–120% 随机。</p>
+        </div>
       </div>
       <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认调低远端恢复点上限并安排合并</label>
       <button class="primary" type="submit">保存任务设置</button>

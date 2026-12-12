@@ -181,6 +181,10 @@ class ZfsCommand:
             "-d", "1", validate_dataset(dataset),
         )
 
+    def list_datasets(self) -> CommandResult:
+        """List ZFS filesystems visible to the configured binary."""
+        return self._run("list", "-H", "-o", "name", "-t", "filesystem")
+
     def holds(self, full_name: str) -> CommandResult:
         validate_snapshot_full_name(full_name)
         return self._run("holds", "-H", full_name)

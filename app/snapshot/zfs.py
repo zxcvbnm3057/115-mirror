@@ -436,6 +436,21 @@ class ZfsAdapter:
             raise ZfsError(f"cannot read GUID of dataset {dataset}")
         return guid
 
+    def list_datasets(self) -> list[str]:
+        """Return visible ZFS filesystem names for the task-creation picker."""
+        result = self._command.list_datasets()
+        names: list[str] = []
+        for line in result.stdout.decode("utf-8", "surrogateescape").splitlines():
+            name = line.strip()
+            if not name:
+                continue
+            try:
+                validate_dataset(name)
+            except ValidationError:
+                continue
+            names.append(name)
+        return sorted(dict.fromkeys(names))
+
     def version_info(self) -> dict[str, object]:
         """Best-effort tool/device version information for logs and the UI."""
         info: dict[str, object] = {
@@ -960,6 +975,32 @@ class ZfsAdapter:
         if not subdir:
             return root
         return self._resolve_subdir(root, root_real, subdir)
+
+    def dataset_mount_path(
+        self, *, subdir: bytes | str | None = None
+    ) -> Path:
+        """Return a readable live-dataset path below the dataset mountpoint."""
+        root = Path(self._effective_mountpoint())
+        if not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
+            raise ZfsPathError(f"dataset mount path is missing or unreadable: {root}")
+        root_real = Path(os.path.realpath(root))
+        if not subdir:
+            return root
+        return self._resolve_subdir(root, root_real, subdir)
+
+    def list_subdirectories(self, *, subdir: bytes | str | None = None) -> list[str]:
+        """List direct child directory names under the dataset (or a subdir)."""
+        target = self.dataset_mount_path(subdir=subdir)
+        try:
+            with os.scandir(target) as entries:
+                names = [
+                    entry.name
+                    for entry in entries
+                    if entry.is_dir(follow_symlinks=False) and entry.name != ".zfs"
+                ]
+        except OSError as exc:
+            raise ZfsPathError(f"cannot read dataset directory {target}: {exc}") from exc
+        return sorted(names, key=str.casefold)
 
     def _resolve_subdir(self, root: Path, root_real: Path, subdir: bytes | str) -> Path:
         raw = subdir if isinstance(subdir, bytes) else os.fsencode(subdir)

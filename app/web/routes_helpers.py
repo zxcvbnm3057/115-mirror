@@ -10,6 +10,69 @@ from fastapi.responses import HTMLResponse
 
 from app.errors import ValidationError
 
+SIZE_UNITS: dict[str, int] = {
+    "B": 1,
+    "KiB": 1024,
+    "MiB": 1024 ** 2,
+    "GiB": 1024 ** 3,
+}
+DEFAULT_SIZE_UNIT = "MiB"
+
+
+def parse_size_bytes(value: Any, unit: str, *, field: str) -> int:
+    """Parse a UI size value in the selected unit and return bytes.
+
+    Empty values return ``0`` so callers can keep their existing meaning
+    (use the system default / leave the repository setting unchanged).
+    """
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        amount = int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field} 必须是整数") from exc
+    if amount < 0:
+        raise ValidationError(f"{field} 不能为负数")
+    factor = SIZE_UNITS.get(unit or DEFAULT_SIZE_UNIT)
+    if factor is None:
+        raise ValidationError(f"{field} 的单位无效")
+    return amount * factor
+
+
+def size_parts(value: int) -> tuple[int, str]:
+    """Split bytes into the largest exact UI unit for prefill/hints."""
+    if value <= 0:
+        return 0, DEFAULT_SIZE_UNIT
+    for unit in ("GiB", "MiB", "KiB"):
+        factor = SIZE_UNITS[unit]
+        if value % factor == 0:
+            return value // factor, unit
+    return value, "B"
+
+
+def parse_int_or_default(value: Any, default: int, *, field: str) -> int:
+    text = str(value or "").strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field} 必须是整数") from exc
+
+
+def parse_ratio(value: Any, default: float, *, field: str) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return default
+    try:
+        ratio = float(text)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field} 必须是数字") from exc
+    if not 0.0 <= ratio < 1.0:
+        raise ValidationError(f"{field} 必须在 [0, 1) 范围内")
+    return ratio
+
 
 def check_csrf(request: Request, supplied: str) -> None:
     expected = getattr(request.state, "csrf", "")

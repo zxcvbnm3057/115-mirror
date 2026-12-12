@@ -155,14 +155,22 @@ class BackupExecutor:
         )
         if self.logical_block_max <= BLOCK_HEADER_SIZE:
             raise ValidationError("logical_block_max_bytes is too small")
-        self.block_jitter = float(
+        legacy_jitter = float(
             ledger.get_config(
                 "block_size_jitter_ratio",
                 settings.resources.block_size_jitter_ratio,
             )
         )
-        if not 0.0 <= self.block_jitter < 1.0:
-            raise ValidationError("block_size_jitter_ratio must be in [0, 1)")
+        self.split_jitter = float(
+            ledger.get_config("split_jitter_ratio", legacy_jitter)
+        )
+        self.pack_jitter = float(
+            ledger.get_config("pack_jitter_ratio", legacy_jitter)
+        )
+        if not 0.0 <= self.split_jitter < 1.0:
+            raise ValidationError("split_jitter_ratio must be in [0, 1)")
+        if not 0.0 <= self.pack_jitter < 1.0:
+            raise ValidationError("pack_jitter_ratio must be in [0, 1)")
         self._pending: list[_PendingMember] = []
         self._pending_bytes = 0
         self._pending_target = 0
@@ -553,7 +561,7 @@ class BackupExecutor:
                     BLOCK_HEADER_SIZE + cipher_size,
                     BLOCK_HEADER_SIZE + jittered_size(
                         self.logical_block_max - BLOCK_HEADER_SIZE,
-                        self.block_jitter,
+                        self.pack_jitter,
                     ),
                 )
             elif (
@@ -565,7 +573,7 @@ class BackupExecutor:
                     BLOCK_HEADER_SIZE + cipher_size,
                     BLOCK_HEADER_SIZE + jittered_size(
                         self.logical_block_max - BLOCK_HEADER_SIZE,
-                        self.block_jitter,
+                        self.pack_jitter,
                     ),
                 )
             self._pending.append(
@@ -635,7 +643,7 @@ class BackupExecutor:
         while offset < source.size:
             length = min(
                 source.size - offset,
-                jittered_size(nominal, self.block_jitter),
+                jittered_size(nominal, self.split_jitter),
             )
             self._enqueue_block(
                 index,

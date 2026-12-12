@@ -88,7 +88,7 @@ docker compose down
 
 ## 4. 密钥、恢复与 GC
 
-**NASBackup Web。** 初始化管理员，授权 115，录入 dataset 密钥。也可在可信工作站运行 `openssl rand -hex 32` 生成密钥并离线保存。
+**NASBackup Web。** 初始化管理员，授权 115，在“新建备份任务”页选择 ZFS 数据集并录入 dataset 密钥；彻底删除最后一个使用该 dataset 的任务时，本机保存的密钥会同步删除。也可在可信工作站运行 `openssl rand -hex 32` 生成密钥并离线保存。
 
 **在 TrueNAS 宿主项目目录 Shell 输入，`nasbackup` 子命令在应用容器内执行。** `/restore/recovered` 是容器路径。恢复与 GC 前停用同一仓库的其他实例，准备原密钥、115 授权和远端根文件夹 ID。
 

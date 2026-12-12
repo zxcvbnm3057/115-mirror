@@ -310,6 +310,9 @@ class MockZfsRunner:
         return self._ok(argv, value.encode() + b"\n")
 
     def _cmd_list(self, argv: Sequence[str], args: Sequence[str]) -> CommandResult:
+        if "filesystem" in args:
+            names = "".join(f"{name}\n" for name in sorted(self._datasets))
+            return self._ok(argv, names.encode())
         positionals = self._positionals(args)
         if not positionals:
             return self._fail(argv, "zfs list: missing dataset")

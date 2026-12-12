@@ -30,6 +30,179 @@
     });
   });
 
+  // Empty fields expose a suggested value through their placeholder.  Pressing
+  // Tab accepts it, matching the "hint" workflow used by the task form.
+  document.querySelectorAll("input[data-hint]").forEach((input) => {
+    input.addEventListener("keydown", (event) => {
+      if (
+        event.key !== "Tab" || event.shiftKey || event.ctrlKey ||
+        event.altKey || event.metaKey || input.value.trim() !== ""
+      ) {
+        return;
+      }
+      const hint = input.dataset.hint || "";
+      if (!hint) return;
+      input.value = hint;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  });
+
+  const initTaskForm = () => {
+    const form = document.getElementById("new-task-form");
+    if (!form) return;
+    const datasetSelect = form.querySelector("[data-dataset-select]");
+    const nameInput = form.querySelector("[data-task-name]");
+    const subdirInput = form.querySelector("[data-subdir-input]");
+    const breadcrumb = document.getElementById("subdir-breadcrumb");
+    const dirList = document.getElementById("subdir-list");
+    const keyState = document.getElementById("dataset-key-state");
+    let configuredDatasets = [];
+    try {
+      configuredDatasets = JSON.parse(
+        keyState?.dataset.configuredDatasets || "[]"
+      );
+    } catch (error) {
+      configuredDatasets = [];
+    }
+
+    const currentPath = () => (subdirInput?.value || "").trim().replace(/^\/+|\/+$/g, "");
+    const selectedDataset = () => (datasetSelect?.value || "").trim();
+
+    const updateKeyState = () => {
+      if (!keyState) return;
+      const dataset = selectedDataset();
+      if (!dataset) {
+        keyState.textContent = "请选择数据集后填写或沿用已有加密密钥。";
+        keyState.className = "field-help";
+      } else if (configuredDatasets.includes(dataset)) {
+        keyState.textContent = "该数据集已配置加密密钥，密钥输入框可以留空。";
+        keyState.className = "field-help ok-text";
+      } else {
+        keyState.textContent = "该数据集尚未配置加密密钥，本次创建必须填写。";
+        keyState.className = "field-help warn-text";
+      }
+    };
+
+    const updateNameHint = () => {
+      if (!nameInput) return;
+      const dataset = selectedDataset();
+      const hint = dataset ? dataset.split("/").pop() : "备份任务";
+      nameInput.dataset.hint = hint;
+      if (!nameInput.value.trim()) {
+        nameInput.placeholder = dataset ? `默认：${hint}` : "例如：照片备份";
+      }
+    };
+
+    const setSubdir = (path) => {
+      if (!subdirInput) return;
+      subdirInput.value = path || "";
+      void loadSubdirs(path || "");
+    };
+
+    const renderBreadcrumb = (path) => {
+      if (!breadcrumb) return;
+      breadcrumb.replaceChildren();
+      const addCrumb = (label, target, current) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "crumb" + (current ? " current" : "");
+        button.textContent = label;
+        button.disabled = current;
+        button.addEventListener("click", () => setSubdir(target));
+        breadcrumb.appendChild(button);
+      };
+      addCrumb("数据集根目录", "", path === "");
+      let accumulated = "";
+      path.split("/").filter(Boolean).forEach((part) => {
+        accumulated = accumulated ? `${accumulated}/${part}` : part;
+        const separator = document.createElement("span");
+        separator.className = "crumb-sep";
+        separator.textContent = "›";
+        breadcrumb.appendChild(separator);
+        addCrumb(part, accumulated, accumulated === path);
+      });
+    };
+
+    const renderDirectories = (entries) => {
+      if (!dirList) return;
+      dirList.replaceChildren();
+      if (!entries.length) {
+        const empty = document.createElement("span");
+        empty.className = "muted small";
+        empty.textContent = "该目录下没有子目录。";
+        dirList.appendChild(empty);
+        return;
+      }
+      entries.forEach((entry) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "dir-chip";
+        button.textContent = `📁 ${entry.name}`;
+        button.title = entry.path;
+        button.addEventListener("click", () => setSubdir(entry.path));
+        dirList.appendChild(button);
+      });
+    };
+
+    const loadSubdirs = async (path) => {
+      if (!breadcrumb || !dirList) return;
+      const dataset = selectedDataset();
+      if (!dataset) {
+        breadcrumb.replaceChildren();
+        const hint = document.createElement("span");
+        hint.className = "muted small";
+        hint.textContent = "选择数据集后可浏览子目录。";
+        breadcrumb.appendChild(hint);
+        dirList.replaceChildren();
+        return;
+      }
+      const message = document.createElement("span");
+      message.className = "muted small";
+      message.textContent = "正在读取目录…";
+      dirList.replaceChildren(message);
+      try {
+        const url = `/api/zfs/subdirs?dataset=${encodeURIComponent(dataset)}&path=${encodeURIComponent(path)}`;
+        const response = await fetch(url, { credentials: "same-origin" });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(payload.message || payload.detail || `HTTP ${response.status}`);
+        }
+        if (subdirInput) subdirInput.value = payload.path || "";
+        renderBreadcrumb(payload.path || "");
+        renderDirectories(payload.entries || []);
+      } catch (error) {
+        breadcrumb.replaceChildren();
+        const failed = document.createElement("span");
+        failed.className = "error-text small";
+        failed.textContent = `无法读取子目录：${error.message || error}`;
+        breadcrumb.appendChild(failed);
+        dirList.replaceChildren();
+      }
+    };
+
+    if (datasetSelect) {
+      datasetSelect.addEventListener("change", () => {
+        updateNameHint();
+        updateKeyState();
+        setSubdir("");
+      });
+    }
+    if (subdirInput) {
+      subdirInput.addEventListener("change", () => {
+        void loadSubdirs(currentPath());
+      });
+    }
+
+    updateNameHint();
+    updateKeyState();
+    if (selectedDataset()) {
+      void loadSubdirs(currentPath());
+    }
+  };
+
+  initTaskForm();
+
   const poll = document.querySelector("[data-running-poll]");
   const body = document.getElementById("running-body");
   if (poll && body) {

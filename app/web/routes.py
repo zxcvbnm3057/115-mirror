@@ -33,12 +33,17 @@ from app.errors import (
 )
 from app.web.auth import MIN_PASSWORD_LENGTH
 from app.web.routes_helpers import (
+    SIZE_UNITS,
     check_csrf,
     client_ip,
     display_path_bytes,
     normalize_ui_path,
+    parse_int_or_default,
+    parse_ratio,
+    parse_size_bytes,
     render,
     safe_next,
+    size_parts,
 )
 from app.web.services import AppContext, UnavailableContentReader
 
@@ -413,6 +418,39 @@ def tasks_page(request: Request):
     return render(request, "tasks.html", rows=rows)
 
 
+def _task_new_context(ctx: AppContext, request: Request, *, form: dict[str, Any]) -> dict[str, Any]:
+    datasets: list[str] = []
+    dataset_error = ""
+    try:
+        datasets = _zfs(request).list_datasets()
+        configured = ctx.effective_settings().zfs.dataset
+        if configured and configured not in datasets:
+            datasets.append(configured)
+        requested = str(form.get("dataset") or "").strip()
+        if requested and requested not in datasets:
+            datasets.append(requested)
+        datasets = sorted(dict.fromkeys(datasets))
+    except Exception as exc:  # noqa: BLE001
+        dataset_error = f"{type(exc).__name__}: {exc}"
+    resources = ctx.effective_settings().resources
+    block_value, block_unit = size_parts(resources.logical_block_max_bytes)
+    small_value, small_unit = size_parts(resources.small_file_max_bytes)
+    jitter = resources.block_size_jitter_ratio
+    return {
+        "datasets": datasets,
+        "dataset_error": dataset_error,
+        "dataset_keys": sorted(ctx.runtime.configured_datasets()),
+        "size_units": list(SIZE_UNITS),
+        "default_block_value": block_value,
+        "default_block_unit": block_unit,
+        "default_small_value": small_value,
+        "default_small_unit": small_unit,
+        "default_split_jitter": f"{jitter:.2f}",
+        "default_pack_jitter": f"{jitter:.2f}",
+        "default_hash_days": resources.hash_interval_days,
+    }
+
+
 @router.get("/tasks/new", response_class=HTMLResponse)
 def task_new_page(request: Request):
     ctx = context(request)
@@ -430,6 +468,32 @@ def task_new_page(request: Request):
         defaults=ctx.effective_settings(),
         error=None,
         form={},
+        **_task_new_context(ctx, request, form={}),
+    )
+
+
+@router.get("/api/zfs/subdirs")
+def zfs_subdirs(request: Request, dataset: str = "", path: str = ""):
+    dataset = dataset.strip()
+    if not dataset:
+        raise ValidationError("dataset is required")
+    normalized = (path or "").strip().strip("/")
+    try:
+        adapter = _zfs(request, dataset=dataset)
+        names = adapter.list_subdirectories(subdir=normalized or None)
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError(f"cannot browse dataset {dataset!r}: {exc}") from exc
+    entries = [
+        {
+            "name": name,
+            "path": f"{normalized}/{name}" if normalized else name,
+        }
+        for name in names
+    ]
+    return JSONResponse(
+        {"dataset": dataset, "path": normalized, "entries": entries}
     )
 
 
@@ -441,14 +505,20 @@ def task_new_submit(
     source_subdir: str = Form(""),
     remote_root_id: str = Form(""),
     schedule_cron: str = Form(""),
-    schedule_utc_offset_minutes: int = Form(0),
+    schedule_utc_offset_minutes: str = Form(""),
     max_remote_snapshots: str = Form(""),
-    full_hash_interval_days: int = Form(30),
+    full_hash_interval_days: str = Form(""),
     concurrency: int = Form(1),
     split_enabled: str = Form(""),
     pack_small_files_enabled: str = Form(""),
-    logical_block_max_bytes: int = Form(0),
-    small_file_max_bytes: int = Form(0),
+    logical_block_max_bytes: str = Form(""),
+    logical_block_max_unit: str = Form("B"),
+    split_jitter_ratio: str = Form(""),
+    small_file_max_bytes: str = Form(""),
+    small_file_max_unit: str = Form("B"),
+    pack_jitter_ratio: str = Form(""),
+    dataset_key: str = Form(""),
+    dataset_key_confirm: str = Form(""),
     notes: str = Form(""),
     csrf_token: str = Form(""),
 ):
@@ -467,15 +537,43 @@ def task_new_submit(
         "split_enabled": split_enabled,
         "pack_small_files_enabled": pack_small_files_enabled,
         "logical_block_max_bytes": logical_block_max_bytes,
+        "logical_block_max_unit": logical_block_max_unit,
+        "split_jitter_ratio": split_jitter_ratio,
         "small_file_max_bytes": small_file_max_bytes,
+        "small_file_max_unit": small_file_max_unit,
+        "pack_jitter_ratio": pack_jitter_ratio,
         "notes": notes,
     }
     try:
+        settings = ctx.effective_settings()
+        default_jitter = settings.resources.block_size_jitter_ratio
         max_snapshots = (
             int(max_remote_snapshots) if max_remote_snapshots.strip() else None
         )
         if max_snapshots is not None and max_snapshots < 1:
             raise ValidationError("max remote snapshots must be positive")
+        utc_offset = parse_int_or_default(
+            schedule_utc_offset_minutes, 0, field="计划时区 UTC 偏移"
+        )
+        hash_days = parse_int_or_default(
+            full_hash_interval_days,
+            settings.resources.hash_interval_days,
+            field="全量哈希校验周期",
+        )
+        if hash_days < 0:
+            raise ValidationError("全量哈希校验周期不能为负数")
+        logical_bytes = parse_size_bytes(
+            logical_block_max_bytes, logical_block_max_unit, field="分片大小上限"
+        )
+        small_bytes = parse_size_bytes(
+            small_file_max_bytes, small_file_max_unit, field="合包的小文件大小上限"
+        )
+        split_jitter = parse_ratio(
+            split_jitter_ratio, default_jitter, field="分片字节浮动比例"
+        )
+        pack_jitter = parse_ratio(
+            pack_jitter_ratio, default_jitter, field="合包字节浮动比例"
+        )
         dataset = dataset.strip()
         adapter = _zfs(request, dataset=dataset)
         environment = adapter.check_environment()
@@ -484,6 +582,14 @@ def task_new_submit(
                 "ZFS is not ready: " + "; ".join(environment.problems)
             )
         dataset_guid = adapter.dataset_guid()
+        key_text = dataset_key.strip()
+        existing_key = ctx.runtime.dataset_key(dataset)
+        if key_text:
+            if dataset_key_confirm != "yes":
+                raise ValidationError("填写新加密密钥时必须勾选已备份确认")
+            ctx.runtime.save_dataset_key(dataset, key_text)
+        elif existing_key is None:
+            raise ValidationError("请为该数据集填写加密密钥，并勾选已备份确认")
         remote_root_id = remote_root_id.strip()
         if remote_root_id:
             remote = ctx.storage().get_info(remote_root_id)
@@ -519,13 +625,17 @@ def task_new_submit(
         ledger.set_max_remote_snapshots(max_snapshots)
         if schedule_cron.strip():
             ledger.set_schedule_cron(schedule_cron.strip())
-        ledger.set_schedule_utc_offset_minutes(int(schedule_utc_offset_minutes))
+        ledger.set_schedule_utc_offset_minutes(utc_offset)
         ledger.set_config("split_enabled", split_enabled == "yes")
         ledger.set_config("pack_small_files_enabled", pack_small_files_enabled == "yes")
-        if logical_block_max_bytes > 0:
-            ledger.set_config("logical_block_max_bytes", int(logical_block_max_bytes))
-        if small_file_max_bytes > 0:
-            ledger.set_config("small_file_max_bytes", int(small_file_max_bytes))
+        if logical_bytes > 0:
+            ledger.set_config("logical_block_max_bytes", logical_bytes)
+        if small_bytes > 0:
+            ledger.set_config("small_file_max_bytes", small_bytes)
+        ledger.set_config("split_jitter_ratio", split_jitter)
+        ledger.set_config("pack_jitter_ratio", pack_jitter)
+        # Keep the legacy shared key in sync for older tools and repositories.
+        ledger.set_config("block_size_jitter_ratio", split_jitter)
         RemoteLayout.ensure(
             storage=ctx.storage(),
             ledger=ledger,
@@ -541,10 +651,10 @@ def task_new_submit(
             remote_root_name=remote.name,
             db_path=str(db_path),
             schedule_cron=schedule_cron,
-            schedule_utc_offset_minutes=int(schedule_utc_offset_minutes),
+            schedule_utc_offset_minutes=utc_offset,
             max_remote_snapshots=max_snapshots,
-            full_hash_interval_days=int(full_hash_interval_days),
-            concurrency=ctx.effective_settings().cloud115.account_concurrency,
+            full_hash_interval_days=hash_days,
+            concurrency=settings.cloud115.account_concurrency,
             notes=notes,
             repo_id=repo_id,
             task_id=task_id,
@@ -556,6 +666,7 @@ def task_new_submit(
                 "dataset": dataset,
                 "remote_root_id": remote_root_id,
                 "schedule_cron": schedule_cron,
+                "dataset_key_configured": bool(key_text),
             },
             client_ip=client_ip(request),
         )
@@ -569,6 +680,7 @@ def task_new_submit(
             defaults=ctx.effective_settings(),
             error=exc.message,
             form=form,
+            **_task_new_context(ctx, request, form=form),
         )
 
 
@@ -588,6 +700,20 @@ def task_detail(request: Request, repo_id: str):
         zfs_environment = _zfs(request).check_environment()
     except Exception:  # noqa: BLE001
         zfs_environment = None
+    legacy_jitter = handle.ledger.get_config(
+        "block_size_jitter_ratio",
+        ctx.settings.resources.block_size_jitter_ratio,
+    )
+    block_bytes = handle.ledger.get_config(
+        "logical_block_max_bytes",
+        ctx.settings.resources.logical_block_max_bytes,
+    )
+    small_bytes = handle.ledger.get_config(
+        "small_file_max_bytes",
+        ctx.settings.resources.small_file_max_bytes,
+    )
+    block_value, block_unit = size_parts(int(block_bytes))
+    small_value, small_unit = size_parts(int(small_bytes))
     return render(
         request,
         "task_detail.html",
@@ -599,9 +725,14 @@ def task_detail(request: Request, repo_id: str):
         remote_status=remote_status,
         remote_error=remote_error,
         zfs_environment=zfs_environment,
-        block_jitter=handle.ledger.get_config(
-            "block_size_jitter_ratio",
-            ctx.settings.resources.block_size_jitter_ratio,
+        size_units=list(SIZE_UNITS),
+        block_size=(block_value, block_unit),
+        small_size=(small_value, small_unit),
+        split_jitter=handle.ledger.get_config(
+            "split_jitter_ratio", legacy_jitter
+        ),
+        pack_jitter=handle.ledger.get_config(
+            "pack_jitter_ratio", legacy_jitter
         ),
         job=ctx.job_for_repo(repo_id),
     )
@@ -645,21 +776,27 @@ def task_settings(
     request: Request,
     repo_id: str,
     schedule_cron: str = Form(""),
-    schedule_utc_offset_minutes: int = Form(0),
+    schedule_utc_offset_minutes: str = Form(""),
     max_remote_snapshots: str = Form(""),
-    full_hash_interval_days: int = Form(30),
+    full_hash_interval_days: str = Form(""),
     concurrency: int = Form(1),
     split_enabled: str = Form(""),
     pack_small_files_enabled: str = Form(""),
-    logical_block_max_bytes: int = Form(0),
-    block_size_jitter_ratio: float = Form(0.2),
-    small_file_max_bytes: int = Form(0),
+    logical_block_max_bytes: str = Form(""),
+    logical_block_max_unit: str = Form("B"),
+    split_jitter_ratio: str = Form(""),
+    small_file_max_bytes: str = Form(""),
+    small_file_max_unit: str = Form("B"),
+    pack_jitter_ratio: str = Form(""),
+    block_size_jitter_ratio: str = Form(""),
     confirm: str = Form(""),
     csrf_token: str = Form(""),
 ):
     check_csrf(request, csrf_token)
     ctx = context(request)
+    settings = ctx.effective_settings()
     record = ctx.registry.get(repo_id)
+    handle = ctx.open_repo(repo_id)
     max_snapshots = int(max_remote_snapshots) if max_remote_snapshots.strip() else None
     current_max = record.max_remote_snapshots
     lowering = (
@@ -673,32 +810,62 @@ def task_settings(
         raise ValidationError(
             "lowering the remote retention limit requires explicit confirmation"
         )
+    utc_offset = parse_int_or_default(
+        schedule_utc_offset_minutes, 0, field="计划时区 UTC 偏移"
+    )
+    hash_days = parse_int_or_default(
+        full_hash_interval_days,
+        settings.resources.hash_interval_days,
+        field="全量哈希校验周期",
+    )
+    if hash_days < 0:
+        raise ValidationError("全量哈希校验周期不能为负数")
+    logical_bytes = parse_size_bytes(
+        logical_block_max_bytes, logical_block_max_unit, field="分片大小上限"
+    )
+    small_bytes = parse_size_bytes(
+        small_file_max_bytes, small_file_max_unit, field="合包的小文件大小上限"
+    )
+    legacy_jitter = handle.ledger.get_config(
+        "block_size_jitter_ratio", settings.resources.block_size_jitter_ratio
+    )
+    # The old single "block_size_jitter_ratio" field remains accepted so
+    # existing bookmarks and scripts keep working.
+    if not split_jitter_ratio.strip() and block_size_jitter_ratio.strip():
+        split_jitter_ratio = block_size_jitter_ratio
+    if not pack_jitter_ratio.strip() and block_size_jitter_ratio.strip():
+        pack_jitter_ratio = block_size_jitter_ratio
+    split_jitter = parse_ratio(
+        split_jitter_ratio,
+        float(handle.ledger.get_config("split_jitter_ratio", legacy_jitter)),
+        field="分片字节浮动比例",
+    )
+    pack_jitter = parse_ratio(
+        pack_jitter_ratio,
+        float(handle.ledger.get_config("pack_jitter_ratio", legacy_jitter)),
+        field="合包字节浮动比例",
+    )
     ctx.registry.update(
         repo_id,
         schedule_cron=schedule_cron.strip(),
-        schedule_utc_offset_minutes=int(schedule_utc_offset_minutes),
+        schedule_utc_offset_minutes=utc_offset,
         max_remote_snapshots=max_snapshots,
-        full_hash_interval_days=int(full_hash_interval_days),
-        concurrency=ctx.effective_settings().cloud115.account_concurrency,
+        full_hash_interval_days=hash_days,
+        concurrency=settings.cloud115.account_concurrency,
     )
-    handle = ctx.open_repo(repo_id)
     handle.ledger.set_max_remote_snapshots(max_snapshots)
     if schedule_cron.strip():
         handle.ledger.set_schedule_cron(schedule_cron.strip())
-    handle.ledger.set_schedule_utc_offset_minutes(int(schedule_utc_offset_minutes))
+    handle.ledger.set_schedule_utc_offset_minutes(utc_offset)
     handle.ledger.set_config("split_enabled", split_enabled == "yes")
     handle.ledger.set_config("pack_small_files_enabled", pack_small_files_enabled == "yes")
-    if not 0.0 <= float(block_size_jitter_ratio) < 1.0:
-        raise ValidationError("block size jitter ratio must be in [0, 1)")
-    if logical_block_max_bytes > 0:
-        handle.ledger.set_config(
-            "logical_block_max_bytes", int(logical_block_max_bytes)
-        )
-    handle.ledger.set_config(
-        "block_size_jitter_ratio", float(block_size_jitter_ratio)
-    )
-    if small_file_max_bytes > 0:
-        handle.ledger.set_config("small_file_max_bytes", int(small_file_max_bytes))
+    if logical_bytes > 0:
+        handle.ledger.set_config("logical_block_max_bytes", logical_bytes)
+    if small_bytes > 0:
+        handle.ledger.set_config("small_file_max_bytes", small_bytes)
+    handle.ledger.set_config("split_jitter_ratio", split_jitter)
+    handle.ledger.set_config("pack_jitter_ratio", pack_jitter)
+    handle.ledger.set_config("block_size_jitter_ratio", split_jitter)
     message = "settings updated"
     if lowering:
         job_id = ctx.compact(repo_id, max_snapshots)
@@ -760,7 +927,20 @@ def task_delete(
     except Exception:  # noqa: BLE001 - DB/remote deletion already succeeded
         pass
     ctx.registry.delete(repo_id)
-    ctx.audit.record("task.delete", target=repo_id, client_ip=client_ip(request))
+    key_deleted = False
+    # Keys are per dataset.  Remove the saved key together with the last task
+    # that used the dataset, but never break another repository still using it.
+    try:
+        if not any(item.dataset == record.dataset for item in ctx.registry.list()):
+            key_deleted = ctx.runtime.delete_dataset_key(record.dataset)
+    except Exception:  # noqa: BLE001 - task deletion already succeeded
+        key_deleted = False
+    ctx.audit.record(
+        "task.delete",
+        target=repo_id,
+        details={"dataset": record.dataset, "dataset_key_deleted": key_deleted},
+        client_ip=client_ip(request),
+    )
     return RedirectResponse("/tasks?msg=task+deleted", status_code=303)
 
 
@@ -1310,8 +1490,6 @@ def settings_page(request: Request):
         tokens=tokens,
         admin=request.app.state.auth.admin_username(),
         sessions=request.app.state.auth.active_session_count(),
-        dataset_keys=sorted(ctx.runtime.configured_datasets()),
-        datasets=sorted({record.dataset for record in ctx.registry.list()}),
         runtime_settings=ctx.effective_settings(),
         reconcile_job=ctx.job_for_repo("__all__"),
     )
@@ -1632,28 +1810,6 @@ def settings_alerts(
     ctx.alerts.update_webhook(webhook_url)
     ctx.audit.record("settings.alerts", details={"webhook_configured": bool(webhook_url)})
     return RedirectResponse("/settings?msg=alert+settings+updated", status_code=303)
-
-
-@router.post("/settings/dataset-key")
-def settings_dataset_key(
-    request: Request,
-    dataset: str = Form(""),
-    key_hex: str = Form(""),
-    confirm: str = Form(""),
-    csrf_token: str = Form(""),
-):
-    check_csrf(request, csrf_token)
-    ctx = context(request)
-    if confirm != "yes":
-        raise ValidationError("setting a dataset key requires explicit confirmation")
-    dataset = dataset.strip()
-    ctx.runtime.save_dataset_key(dataset, key_hex)
-    ctx.audit.record(
-        "settings.dataset_key",
-        target=dataset,
-        client_ip=client_ip(request),
-    )
-    return RedirectResponse("/settings?msg=dataset+key+configured", status_code=303)
 
 
 @router.post("/settings/password")
