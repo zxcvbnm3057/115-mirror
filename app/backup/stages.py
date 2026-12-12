@@ -1,31 +1,31 @@
-"""Per-stage backup progress and adaptive upload buffering.
+"""Per-stage backup progress and byte-bounded upload buffering.
 
-The backup runs as a four-stage pipeline: the snapshot tree is scanned, file
-contents are fingerprinted, logical blocks are packed, and objects are uploaded.
-This module keeps each stage's counters independent so the Web UI can show them
-side by side instead of a single overwritten ``done/total`` pair.
+Scanning and hashing are one continuous producer stage.  Packing and uploading
+consume from a buffer whose capacity is measured in bytes (not item count) and
+adapts to the measured upload egress and queue wait time.
 """
 
 from __future__ import annotations
 
-import queue
+import contextlib
+import os
+import pickle
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-STAGE_ORDER = ("SCAN", "HASH", "PACK", "UPLOAD")
+STAGE_ORDER = ("SCAN_HASH", "PACK", "UPLOAD")
 STAGE_LABELS = {
-    "SCAN": "扫描",
-    "HASH": "Hash",
+    "SCAN_HASH": "扫描 + Hash",
     "PACK": "打包",
     "UPLOAD": "上传",
 }
 STAGE_UNITS = {
-    "SCAN": "entries",
-    "HASH": "bytes",
+    "SCAN_HASH": "bytes",
     "PACK": "bytes",
     "UPLOAD": "bytes",
 }
@@ -46,7 +46,7 @@ class _Stage:
 
 
 class StageTracker:
-    """Thread-safe independent counters for the four backup stages."""
+    """Thread-safe independent counters for the backup pipeline stages."""
 
     def __init__(
         self,
@@ -106,10 +106,7 @@ class StageTracker:
             stage = self._stages[key]
             stage.state = "done"
             stage.finished_at = self._now()
-            if stage.total and stage.done < stage.total:
-                stage.total = stage.done
-            if not stage.total:
-                stage.total = stage.done
+            stage.total = stage.done
             if message is not None:
                 stage.message = message
             stage.samples.append((stage.finished_at, stage.done))
@@ -166,47 +163,199 @@ class StageTracker:
             return result
 
 
-class AdaptiveUploadQueue(queue.Queue):
-    """A regular queue whose capacity can be changed while producers wait."""
 
-    def set_capacity(self, capacity: int) -> None:
+
+class SpoolQueue:
+    """Disk-backed FIFO between the scan/hash producer and the packer.
+
+    Metadata records are tiny compared with file data, so spooling them lets
+    scanning and hashing continue at full speed even when the byte-limited
+    upload buffer is full.  There is exactly one writer and one reader.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._condition = threading.Condition()
+        self._write_file = self.path.open("w+b")
+        self._read_file = self.path.open("rb")
+        self._read_offset = 0
+        self._write_offset = 0
+        self._count = 0
+        self._closed = False
+        self._spooled_bytes = 0
+
+    @property
+    def spooled_bytes(self) -> int:
+        with self._condition:
+            return self._spooled_bytes
+
+    def put(self, item: Any) -> None:
+        payload = pickle.dumps(item, protocol=5)
+        header = len(payload).to_bytes(8, "big")
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("spool queue is closed")
+            self._write_file.seek(self._write_offset)
+            self._write_file.write(header)
+            self._write_file.write(payload)
+            self._write_file.flush()
+            self._write_offset += len(header) + len(payload)
+            self._spooled_bytes += len(payload)
+            self._count += 1
+            self._condition.notify_all()
+
+    def get(self) -> Any:
+        with self._condition:
+            while self._count == 0 and not self._closed:
+                self._condition.wait()
+            if self._count == 0:
+                return None
+            self._read_file.seek(self._read_offset)
+            raw_length = self._read_file.read(8)
+            if len(raw_length) != 8:
+                raise RuntimeError("spool queue is truncated")
+            length = int.from_bytes(raw_length, "big")
+            payload = self._read_file.read(length)
+            if len(payload) != length:
+                raise RuntimeError("spool queue is truncated")
+            self._read_offset += 8 + length
+            self._spooled_bytes -= length
+            self._count -= 1
+            self._condition.notify_all()
+            return pickle.loads(payload)
+
+    def finish(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        for handle in (self._read_file, self._write_file):
+            with contextlib.suppress(OSError):
+                handle.close()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+
+
+class ByteUploadQueue:
+    """A bounded upload queue whose limit is measured in bytes.
+
+    A single item is always admitted when the buffer is empty so an oversized
+    logical block cannot deadlock the pipeline.
+    """
+
+    def __init__(self, capacity_bytes: int) -> None:
+        self._condition = threading.Condition()
+        self._items: deque[tuple[Any, int, float]] = deque()
+        self._capacity_bytes = max(1, int(capacity_bytes))
+        self._buffered_bytes = 0
+        self._unfinished = 0
+        self._closed = False
+
+    @property
+    def capacity_bytes(self) -> int:
+        with self._condition:
+            return self._capacity_bytes
+
+    @property
+    def buffered_bytes(self) -> int:
+        with self._condition:
+            return self._buffered_bytes
+
+    def set_capacity_bytes(self, capacity: int) -> None:
         capacity = max(1, int(capacity))
-        with self.mutex:
-            if capacity == self.maxsize:
+        with self._condition:
+            if capacity == self._capacity_bytes:
                 return
-            self.maxsize = capacity
-            self.not_full.notify_all()
+            self._capacity_bytes = capacity
+            self._condition.notify_all()
+
+    def put(self, item: Any, size: int, *, timeout: float | None = None) -> bool:
+        size = max(0, int(size))
+        with self._condition:
+            while True:
+                if self._closed:
+                    raise RuntimeError("upload buffer is closed")
+                if self._buffered_bytes == 0:
+                    break
+                if self._buffered_bytes + size <= self._capacity_bytes:
+                    break
+                if not self._condition.wait(timeout):
+                    return False
+            self._items.append((item, size, time.monotonic()))
+            self._buffered_bytes += size
+            self._unfinished += 1
+            self._condition.notify_all()
+            return True
+
+    def get(self) -> tuple[Any, int, float]:
+        with self._condition:
+            while not self._items and not self._closed:
+                self._condition.wait()
+            if not self._items:
+                return None, 0, 0.0
+            item, size, enqueued_at = self._items.popleft()
+            self._buffered_bytes -= size
+            self._condition.notify_all()
+            return item, size, enqueued_at
+
+    def task_done(self) -> None:
+        with self._condition:
+            if self._unfinished > 0:
+                self._unfinished -= 1
+            self._condition.notify_all()
+
+    def join(self) -> None:
+        with self._condition:
+            while self._unfinished > 0:
+                self._condition.wait()
+
+    def drain(self) -> int:
+        with self._condition:
+            count = len(self._items)
+            self._items.clear()
+            self._buffered_bytes = 0
+            self._unfinished = max(0, self._unfinished - count)
+            self._condition.notify_all()
+            return count
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
 
 
 class UploadBufferController:
-    """Adapt the upload queue depth from recent egress speed and wait time.
+    """Adapt the byte capacity from recent egress speed and wait time.
 
-    The target is a buffer covering ``target_seconds`` of the last minute's
-    upload egress.  When the measured average queue wait grows, the target is
-    shortened; when the uploader keeps up, it is lengthened.  This avoids a
-    permanently oversized buffer while still giving the uploader enough work.
+    The target is a buffer covering ``target_seconds`` of the measured upload
+    egress.  High average queue wait shortens the target; low wait lengthens it.
+    Both the egress and wait samples use a rolling 60-second window.
     """
 
     def __init__(
         self,
-        buffer: AdaptiveUploadQueue,
+        buffer: ByteUploadQueue,
         *,
-        min_items: int = 1,
-        max_items: int = 64,
+        min_bytes: int = 8 * 1024 * 1024,
+        max_bytes: int = 512 * 1024 * 1024,
         window_seconds: float = 60.0,
         adjust_interval: float = 2.0,
         now: Callable[[], float] = time.monotonic,
     ) -> None:
         self.buffer = buffer
-        self.min_items = max(1, int(min_items))
-        self.max_items = max(self.min_items, int(max_items))
+        self.min_bytes = max(1, int(min_bytes))
+        self.max_bytes = max(self.min_bytes, int(max_bytes))
         self._window = max(1.0, float(window_seconds))
         self._adjust_interval = max(0.2, float(adjust_interval))
         self._now = now
         self._lock = threading.RLock()
         self._waits: deque[tuple[float, float]] = deque()
         self._bytes: deque[tuple[float, int]] = deque()
-        self._blocks: deque[tuple[float, int]] = deque()
         self._target_seconds = 15.0
         self._last_adjust = now()
 
@@ -226,17 +375,9 @@ class UploadBufferController:
             self._bytes.append((now, int(count)))
             self._prune(now)
 
-    def record_block(self, size: int) -> None:
-        if size <= 0:
-            return
-        now = self._now()
-        with self._lock:
-            self._blocks.append((now, int(size)))
-            self._prune(now)
-
     def _prune(self, now: float) -> None:
         cutoff = now - self._window
-        for series in (self._waits, self._bytes, self._blocks):
+        for series in (self._waits, self._bytes):
             while series and series[0][0] < cutoff:
                 series.popleft()
 
@@ -251,30 +392,21 @@ class UploadBufferController:
         return self._total(series) / span
 
     def maybe_adjust(self) -> tuple[int, float, float]:
-        """Return ``(capacity, upload_bps, average_wait)`` after adjustment."""
+        """Return ``(capacity_bytes, upload_bps, average_wait)``."""
         now = self._now()
         with self._lock:
             self._prune(now)
-            if now - self._last_adjust < self._adjust_interval:
-                capacity = self.buffer.maxsize
-                bps = self._rate(self._bytes, now)
-                waits = [value for _, value in self._waits]
-                avg_wait = sum(waits) / len(waits) if waits else 0.0
-                return capacity, bps, avg_wait
-            self._last_adjust = now
             waits = [value for _, value in self._waits]
             avg_wait = sum(waits) / len(waits) if waits else 0.0
+            if now - self._last_adjust < self._adjust_interval:
+                return self.buffer.capacity_bytes, self._rate(self._bytes, now), avg_wait
+            self._last_adjust = now
             if avg_wait > 5.0:
                 self._target_seconds = max(5.0, self._target_seconds * 0.85)
             elif avg_wait < 1.0:
                 self._target_seconds = min(60.0, self._target_seconds * 1.15)
             bps = self._rate(self._bytes, now)
-            blocks = [size for _, size in self._blocks]
-            avg_block = sum(blocks) / len(blocks) if blocks else 0.0
-            if bps > 0 and avg_block > 0:
-                desired = int((bps * self._target_seconds) / avg_block)
-            else:
-                desired = self.buffer.maxsize
-            capacity = max(self.min_items, min(self.max_items, desired))
-            self.buffer.set_capacity(capacity)
+            desired = int(bps * self._target_seconds) if bps > 0 else self.buffer.capacity_bytes
+            capacity = max(self.min_bytes, min(self.max_bytes, desired))
+            self.buffer.set_capacity_bytes(capacity)
             return capacity, bps, avg_wait

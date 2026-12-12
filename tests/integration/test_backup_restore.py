@@ -209,13 +209,12 @@ def test_backup_reports_independent_stage_progress(env):
     executor.run()
     assert updates
     last = updates[-1]
-    assert set(last) == {"SCAN", "HASH", "PACK", "UPLOAD"}
-    assert last["SCAN"]["done"] >= 2
-    assert last["HASH"]["done"] == 2048 + 4096
+    assert set(last) == {"SCAN_HASH", "PACK", "UPLOAD"}
+    assert last["SCAN_HASH"]["done"] > 0
+    assert "2 项" in last["SCAN_HASH"]["message"]
     assert last["PACK"]["done"] > 0
     assert last["UPLOAD"]["done"] == last["UPLOAD"]["total"] > 0
     assert last["UPLOAD"]["state"] == "done"
-    assert last["SCAN"]["done"] != last["HASH"]["done"]
 
 
 def _live_tree(env):

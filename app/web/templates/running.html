@@ -6,7 +6,7 @@
   {% set stages = (job.metrics or {}).get('stages') or {} %}
   {% if stages %}
   <div class="stage-list">
-    {% for key in ['SCAN', 'HASH', 'PACK', 'UPLOAD'] %}
+    {% for key in ['SCAN_HASH', 'PACK', 'UPLOAD'] %}
       {% set stage = stages.get(key) or {} %}
       {% set done = stage.get('done', 0) %}
       {% set total = stage.get('total', 0) %}
@@ -30,7 +30,7 @@
   </div>
   {% else %}<span class="muted small">等待实时阶段数据…</span>{% endif %}
 {%- endmacro %}
-<div class="page-head"><div><h1>运行状态</h1><p class="muted">通过 WebSocket 实时更新。备份按扫描、Hash、打包、上传四个阶段分别显示进度。</p></div></div>
+<div class="page-head"><div><h1>运行状态</h1><p class="muted">通过 WebSocket 实时更新。备份按扫描 + Hash、打包、上传三个阶段分别显示进度。</p></div></div>
 {% for job in jobs %}{% if job.kind == 'restore' and job.status == 'RUNNING' %}
 <div class="button-row">
   <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停恢复</button></form>

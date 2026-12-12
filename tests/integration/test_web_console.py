@@ -511,6 +511,8 @@ def test_runtime_settings_are_editable_in_console(web):
         data={
             "buffer_bytes": 2 * 1024 * 1024,
             "upload_queue_max_items": 32,
+            "upload_buffer_min_bytes": 4 * 1024 * 1024,
+            "upload_buffer_max_bytes": 64 * 1024 * 1024,
             "download_concurrency": 3,
             "task_memory_limit_bytes": 256 * 1024 * 1024,
             "hash_interval_days": 14,
@@ -523,6 +525,8 @@ def test_runtime_settings_are_editable_in_console(web):
     assert response.status_code == 303
     settings = web["app"].state.context.effective_settings()
     assert settings.resources.buffer_bytes == 2 * 1024 * 1024
+    assert settings.resources.upload_buffer_min_bytes == 4 * 1024 * 1024
+    assert settings.resources.upload_buffer_max_bytes == 64 * 1024 * 1024
     assert settings.resources.hash_interval_days == 14
     assert settings.logging.level == "DEBUG"
     response = client.post(

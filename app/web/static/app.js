@@ -214,8 +214,8 @@
       timeZone, year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
     });
-    const stageOrder = ["SCAN", "HASH", "PACK", "UPLOAD"];
-    const stageLabels = { SCAN: "扫描", HASH: "Hash", PACK: "打包", UPLOAD: "上传" };
+    const stageOrder = ["SCAN_HASH", "PACK", "UPLOAD"];
+    const stageLabels = { SCAN_HASH: "扫描 + Hash", PACK: "打包", UPLOAD: "上传" };
     const label = (code, labels) => Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : code;
     const esc = (value) =>
       String(value ?? "").replace(/[&<>"']/g, (ch) => ({

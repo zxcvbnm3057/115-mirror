@@ -1722,6 +1722,8 @@ def settings_runtime(
     request: Request,
     buffer_bytes: int = Form(4 * 1024 * 1024),
     upload_queue_max_items: int = Form(64),
+    upload_buffer_min_bytes: int = Form(8 * 1024 * 1024),
+    upload_buffer_max_bytes: int = Form(512 * 1024 * 1024),
     download_concurrency: int = Form(2),
     task_memory_limit_bytes: int = Form(512 * 1024 * 1024),
     hash_interval_days: int = Form(30),
@@ -1734,6 +1736,8 @@ def settings_runtime(
     ctx.runtime.save_resources(
         buffer_bytes=buffer_bytes,
         upload_queue_max_items=upload_queue_max_items,
+        upload_buffer_min_bytes=upload_buffer_min_bytes,
+        upload_buffer_max_bytes=upload_buffer_max_bytes,
         download_concurrency=download_concurrency,
         task_memory_limit_bytes=task_memory_limit_bytes,
         hash_interval_days=hash_interval_days,
@@ -1745,6 +1749,8 @@ def settings_runtime(
         details={
             "buffer_bytes": buffer_bytes,
             "upload_queue_max_items": upload_queue_max_items,
+            "upload_buffer_min_bytes": upload_buffer_min_bytes,
+            "upload_buffer_max_bytes": upload_buffer_max_bytes,
             "download_concurrency": download_concurrency,
             "log_level": log_level,
         },

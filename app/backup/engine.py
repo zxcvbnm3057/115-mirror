@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import queue
 import re
 import secrets
 import threading
@@ -28,7 +27,8 @@ from typing import Any, Protocol
 from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource, jittered_size
 from app.backup.scanner import ScanReport, SnapshotScanner
 from app.backup.stages import (
-    AdaptiveUploadQueue,
+    ByteUploadQueue,
+    SpoolQueue,
     StageTracker,
     UploadBufferController,
 )
@@ -200,7 +200,7 @@ class BackupExecutor:
         self._pending_bytes = 0
         self._pending_target = 0
         self._faulted_objects: set[str] = set()
-        self._upload_queue: AdaptiveUploadQueue | None = None
+        self._upload_queue: ByteUploadQueue | None = None
         self._upload_workers: list[threading.Thread] = []
         self._upload_controller: UploadBufferController | None = None
         self._upload_error: BaseException | None = None
@@ -209,11 +209,10 @@ class BackupExecutor:
         self._layout_lock = threading.RLock()
         self._open_sources: list[Any] = []
         self._stages = StageTracker()
-        self._scan_queue: queue.Queue[Any] | None = None
-        self._prepared_queue: queue.Queue[Any] | None = None
-        self._scanner_thread: threading.Thread | None = None
-        self._hasher_thread: threading.Thread | None = None
+        self._prepared_queue: SpoolQueue | None = None
+        self._producer_thread: threading.Thread | None = None
         self._pipeline_stop = threading.Event()
+        self._pipeline_error: BaseException | None = None
         self._last_progress_emit = 0.0
         with contextlib.suppress(Exception):
             self._faulted_objects = {
@@ -247,7 +246,7 @@ class BackupExecutor:
                 if pack["done"]:
                     done, total = pack["done"], pack["total"] or pack["done"]
                 else:
-                    scan = stages["SCAN"]
+                    scan = stages["SCAN_HASH"]
                     done, total = scan["done"], scan["total"] or scan["done"]
         metrics = {"stages": stages}
         try:
@@ -900,121 +899,67 @@ class BackupExecutor:
 
 
     # ------------------------------------------------------------- pipeline
-    def _put_pipeline(self, target: queue.Queue[Any], item: Any) -> bool:
-        while not self._pipeline_stop.is_set():
-            if self.cancel_event is not None and self.cancel_event.is_set():
-                raise OperationCancelled("backup cancelled")
-            try:
-                target.put(item, timeout=0.2)
-                return True
-            except queue.Full:
-                continue
-        return False
-
     def _start_pipeline(self, scan_iterator: Any, *, scan_total: int = 0) -> None:
         self._pipeline_stop.clear()
-        self._scan_queue = queue.Queue(maxsize=256)
-        self._prepared_queue = queue.Queue(maxsize=256)
-        self._stages.start("SCAN")
+        self._pipeline_error = None
+        self._prepared_queue = SpoolQueue(
+            self.work_dir / f"producer-{uuid.uuid4().hex}.spool"
+        )
+        self._stages.start("SCAN_HASH")
         if scan_total:
-            self._stages.update("SCAN", total=scan_total)
-        self._scanner_thread = threading.Thread(
-            target=self._scan_worker,
+            self._stages.update("SCAN_HASH", message=f"0 / {scan_total} 项")
+        self._producer_thread = threading.Thread(
+            target=self._scan_hash_worker,
             args=(scan_iterator,),
-            name=f"nasb-scan-{self.repo_id[:8]}",
+            name=f"nasb-producer-{self.repo_id[:8]}",
             daemon=True,
         )
-        self._hasher_thread = threading.Thread(
-            target=self._hash_worker,
-            name=f"nasb-hash-{self.repo_id[:8]}",
-            daemon=True,
-        )
-        self._scanner_thread.start()
-        self._hasher_thread.start()
+        self._producer_thread.start()
         self._report("PROCESSING", force=True)
 
-    def _scan_worker(self, scan_iterator: Any) -> None:
-        assert self._scan_queue is not None
+    def _scan_hash_worker(self, scan_iterator: Any) -> None:
+        """Scan and hash continuously; network backpressure never reaches it."""
+        assert self._prepared_queue is not None
+        count = 0
         try:
             for item in scan_iterator:
                 if self._pipeline_stop.is_set():
                     return
                 self._wait_if_paused()
+                prepared = self._prepare_entry(item)
+                self._prepared_queue.put((item, prepared))
+                if prepared is not None:
+                    self._stages.update("SCAN_HASH", add=prepared.cipher_size)
                 if item.entry_type == "FILE":
-                    self._stages.update("HASH", add_total=item.size)
-                if not self._put_pipeline(self._scan_queue, item):
-                    return
-                self._stages.update("SCAN", add=1)
+                    count += 1
+                self._stages.update("SCAN_HASH", message=f"{count} 项")
                 self._report("PROCESSING")
-            self._stages.finish("SCAN")
+            self._stages.finish("SCAN_HASH", message=f"{count} 项")
             self._report("PROCESSING", force=True)
-            self._put_pipeline(self._scan_queue, None)
-        except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
+            self._prepared_queue.finish()
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the packer
+            self._pipeline_error = exc
             self._stages.fail(str(exc))
-            self._put_pipeline(self._scan_queue, exc)
-
-    def _hash_worker(self) -> None:
-        assert self._scan_queue is not None and self._prepared_queue is not None
-        self._stages.start("HASH")
-        try:
-            while True:
-                item = self._scan_queue.get()
-                try:
-                    if item is None:
-                        self._stages.finish("HASH")
-                        self._put_pipeline(self._prepared_queue, None)
-                        return
-                    if isinstance(item, BaseException):
-                        self._put_pipeline(self._prepared_queue, item)
-                        return
-                    self._wait_if_paused()
-                    prepared = self._prepare_entry(item)
-                    if not self._put_pipeline(self._prepared_queue, (item, prepared)):
-                        return
-                    if prepared is not None:
-                        self._stages.update("HASH", add=item.size)
-                        self._report("PROCESSING")
-                finally:
-                    self._scan_queue.task_done()
-        except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
-            self._stages.fail(str(exc))
-            self._put_pipeline(self._prepared_queue, exc)
+            if self._prepared_queue is not None:
+                self._prepared_queue.finish()
 
     def _iter_prepared(self):
         assert self._prepared_queue is not None
         while True:
             payload = self._prepared_queue.get()
-            try:
-                if payload is None:
-                    return
-                if isinstance(payload, BaseException):
-                    raise payload
-                yield payload
-            finally:
-                self._prepared_queue.task_done()
+            if payload is None:
+                if self._pipeline_error is not None:
+                    raise self._pipeline_error
+                return
+            yield payload
 
     def _stop_pipeline(self) -> None:
         self._pipeline_stop.set()
-        threads = [self._scanner_thread, self._hasher_thread]
-        for target in (self._scan_queue, self._prepared_queue):
-            if target is None:
-                continue
-            with contextlib.suppress(queue.Empty):
-                while True:
-                    target.get_nowait()
-                    target.task_done()
-        if self._scan_queue is not None:
-            with contextlib.suppress(queue.Full):
-                self._scan_queue.put_nowait(None)
         if self._prepared_queue is not None:
-            with contextlib.suppress(queue.Full):
-                self._prepared_queue.put_nowait(None)
-        for thread in threads:
-            if thread is not None:
-                thread.join(timeout=15)
-        self._scanner_thread = None
-        self._hasher_thread = None
-        self._scan_queue = None
+            self._prepared_queue.close()
+        if self._producer_thread is not None:
+            self._producer_thread.join(timeout=15)
+        self._producer_thread = None
         self._prepared_queue = None
 
     def _resolve_original_path(self, relative_path: bytes) -> bytes:
@@ -1025,14 +970,16 @@ class BackupExecutor:
     def _start_uploader(self) -> None:
         if self._upload_queue is not None:
             return
-        max_items = max(1, int(self.settings.resources.upload_queue_max_items))
+        min_bytes = max(1, int(self.settings.resources.upload_buffer_min_bytes))
+        max_bytes = max(
+            min_bytes, int(self.settings.resources.upload_buffer_max_bytes)
+        )
         workers = max(1, min(4, int(self.settings.cloud115.account_concurrency)))
-        initial = min(max_items, max(1, workers * 2))
-        self._upload_queue = AdaptiveUploadQueue(maxsize=initial)
+        self._upload_queue = ByteUploadQueue(min_bytes)
         self._upload_controller = UploadBufferController(
             self._upload_queue,
-            min_items=1,
-            max_items=max_items,
+            min_bytes=min_bytes,
+            max_bytes=max_bytes,
         )
         self._stages.start("UPLOAD")
         self._upload_workers = [
@@ -1068,15 +1015,16 @@ class BackupExecutor:
         # index never references an unverified object.
         index.upsert_file_contents(contents)
         self._stages.update("UPLOAD", add_total=block.size)
-        job = (block, object_id, segment_specs, block.size, time.monotonic())
-        # A full queue blocks the producer; this is the required backpressure.
-        self._upload_queue.put(job)
+        job = (block, object_id, segment_specs)
+        # A full byte budget blocks the packer; scanning/hashing keeps running
+        # until the prepared metadata queue itself reaches its memory cap.
+        self._upload_queue.put(job, block.size)
         self._report("PROCESSING")
 
     def _upload_worker(self) -> None:
         assert self._upload_queue is not None
         while True:
-            job = self._upload_queue.get()
+            job, size, enqueued_at = self._upload_queue.get()
             try:
                 if job is None:
                     return
@@ -1084,7 +1032,7 @@ class BackupExecutor:
                     continue
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise OperationCancelled("backup cancelled")
-                block, object_id, segment_specs, size, enqueued_at = job
+                block, object_id, segment_specs = job
                 if self._upload_controller is not None:
                     self._upload_controller.observe_wait(
                         max(0.0, time.monotonic() - enqueued_at)
@@ -1122,15 +1070,14 @@ class BackupExecutor:
                     if self._upload_controller is not None:
                         self._upload_controller.record_bytes(remaining)
                 if self._upload_controller is not None:
-                    self._upload_controller.record_block(size)
-                    previous = self._upload_queue.maxsize
+                    previous = self._upload_queue.capacity_bytes
                     capacity, bps, avg_wait = self._upload_controller.maybe_adjust()
                     if capacity != previous:
                         logger.info(
-                            "adaptive upload buffer: %d -> %d items "
+                            "adaptive upload buffer: %.1f -> %.1f MiB "
                             "(egress %.2f MiB/s, avg wait %.2fs)",
-                            previous,
-                            capacity,
+                            previous / (1024 * 1024),
+                            capacity / (1024 * 1024),
                             bps / (1024 * 1024),
                             avg_wait,
                         )
@@ -1151,8 +1098,7 @@ class BackupExecutor:
         if self._upload_queue is None:
             return
         self._upload_queue.join()
-        for _ in self._upload_workers:
-            self._upload_queue.put(None)
+        self._upload_queue.close()
         for thread in self._upload_workers:
             thread.join(timeout=60)
         self._stages.finish("UPLOAD")
@@ -1207,12 +1153,9 @@ class BackupExecutor:
         # Drop queued work, then let in-flight uploads finish before closing the
         # plaintext sources they may still be reading.
         with contextlib.suppress(Exception):
-            while True:
-                self._upload_queue.get_nowait()
-                self._upload_queue.task_done()
+            self._upload_queue.drain()
         with contextlib.suppress(Exception):
-            for _ in self._upload_workers:
-                self._upload_queue.put_nowait(None)
+            self._upload_queue.close()
         for thread in self._upload_workers:
             thread.join(timeout=60)
         self._close_sources()

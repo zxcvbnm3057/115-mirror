@@ -110,7 +110,11 @@
   <form method="post" action="/settings/runtime" class="stack compact">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>读写缓冲区大小（字节）<input type="number" min="1024" name="buffer_bytes" value="{{ runtime_settings.resources.buffer_bytes }}"></label>
-    <label>上传队列上限（项）<input type="number" min="1" name="upload_queue_max_items" value="{{ runtime_settings.resources.upload_queue_max_items }}"></label>
+    <div class="grid2">
+      <label>上传缓冲下限（字节）<input type="number" min="1024" name="upload_buffer_min_bytes" value="{{ runtime_settings.resources.upload_buffer_min_bytes }}"></label>
+      <label>上传缓冲上限（字节）<input type="number" min="1024" name="upload_buffer_max_bytes" value="{{ runtime_settings.resources.upload_buffer_max_bytes }}"></label>
+    </div>
+    <p class="field-help">缓冲按字节计量，并按最近 60 秒出口速度和平均排队等待时间自动调整。</p>
     <label>下载并发数<input type="number" min="1" name="download_concurrency" value="{{ runtime_settings.resources.download_concurrency }}"></label>
     <label>单任务内存预算（字节）<input type="number" min="1048576" name="task_memory_limit_bytes" value="{{ runtime_settings.resources.task_memory_limit_bytes }}"></label>
     <div class="grid2">
@@ -179,7 +183,7 @@
     <dt>数据库目录</dt><dd><code>{{ settings.paths.database_dir }}</code></dd>
     <dt>日志级别</dt><dd>{{ settings.logging.level }}</dd>
     <dt>ZFS 数据集</dt><dd><code>{{ settings.zfs.dataset or '-' }}</code></dd>
-    <dt>上传队列上限</dt><dd>{{ settings.resources.upload_queue_max_items }}</dd>
+    <dt>上传缓冲范围</dt><dd>{{ settings.resources.upload_buffer_min_bytes }} – {{ settings.resources.upload_buffer_max_bytes }} 字节</dd>
     <dt>全量哈希校验周期</dt><dd>{{ settings.resources.hash_interval_days }} 天</dd>
     <dt>凭证文件</dt><dd><code>{{ settings.cloud115.token_file }}</code></dd>
   </dl>

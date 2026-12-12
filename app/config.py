@@ -181,6 +181,8 @@ class RetentionSettings:
 class ResourceSettings:
     buffer_bytes: int = 4 * MIB
     upload_queue_max_items: int = 64
+    upload_buffer_min_bytes: int = 8 * MIB
+    upload_buffer_max_bytes: int = 512 * MIB
     download_concurrency: int = 2
     task_memory_limit_bytes: int = 512 * MIB
     split_enabled: bool = False
@@ -281,6 +283,8 @@ class Settings:
             "resources": {
                 "buffer_bytes": self.resources.buffer_bytes,
                 "upload_queue_max_items": self.resources.upload_queue_max_items,
+                "upload_buffer_min_bytes": self.resources.upload_buffer_min_bytes,
+                "upload_buffer_max_bytes": self.resources.upload_buffer_max_bytes,
                 "split_enabled": self.resources.split_enabled,
                 "pack_small_files_enabled": self.resources.pack_small_files_enabled,
                 "logical_block_max_bytes": self.resources.logical_block_max_bytes,
@@ -567,6 +571,16 @@ def load_settings(path: str | Path | None = None) -> Settings:
         ),
         upload_queue_max_items=_int(
             _get(res_raw, "upload_queue_max_items", 64), "resources.upload_queue_max_items", 1
+        ),
+        upload_buffer_min_bytes=_int(
+            _get(res_raw, "upload_buffer_min_bytes", 8 * MIB),
+            "resources.upload_buffer_min_bytes",
+            1024,
+        ),
+        upload_buffer_max_bytes=_int(
+            _get(res_raw, "upload_buffer_max_bytes", 512 * MIB),
+            "resources.upload_buffer_max_bytes",
+            1024,
         ),
         download_concurrency=_int(
             _get(res_raw, "download_concurrency", 2), "resources.download_concurrency", 1

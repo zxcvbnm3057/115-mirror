@@ -121,6 +121,8 @@ class RuntimeStore:
         for key in (
             "buffer_bytes",
             "upload_queue_max_items",
+            "upload_buffer_min_bytes",
+            "upload_buffer_max_bytes",
             "download_concurrency",
             "task_memory_limit_bytes",
             "hash_interval_days",
@@ -275,6 +277,8 @@ class RuntimeStore:
         allowed = {
             "buffer_bytes",
             "upload_queue_max_items",
+            "upload_buffer_min_bytes",
+            "upload_buffer_max_bytes",
             "download_concurrency",
             "task_memory_limit_bytes",
             "hash_interval_days",
@@ -290,6 +294,8 @@ class RuntimeStore:
         for key in (
             "buffer_bytes",
             "upload_queue_max_items",
+            "upload_buffer_min_bytes",
+            "upload_buffer_max_bytes",
             "download_concurrency",
             "task_memory_limit_bytes",
             "hash_interval_days",

@@ -73,6 +73,8 @@ delete_confirm_budget_seconds = 600
 [resources]
 buffer_bytes = 4194304
 upload_queue_max_items = 64
+upload_buffer_min_bytes = 8388608
+upload_buffer_max_bytes = 536870912
 download_concurrency = 2
 task_memory_limit_bytes = 536870912
 split_enabled = false
