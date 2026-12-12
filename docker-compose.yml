@@ -1,48 +1,38 @@
-# Edit these site-specific values directly. No .env is required.
-x-nasbackup:
-  dataset: &dataset tank/photos
-  source: &source /mnt/tank/photos
-  data: &data /mnt/tank/nasbackup-state
-  restore: &restore /mnt/tank/nasbackup-restore
+# Edit the host paths below directly; no .env or variables are required.
+# Add one bind block per dataset. Each dataset stays independent and is mounted
+# read-only at its own host mountpoint. rslave lets host ZFS snapshot automounts
+# propagate into the container.
 services:
   nasbackup:
-    # Pull the prebuilt multi-stage image; use `build: .` only for local source builds.
-    image: ${NASB_IMAGE:-ghcr.io/zxcvbnm3057/115-mirror:latest}
+    image: ghcr.io/zxcvbnm3057/115-mirror:latest
     pull_policy: always
+    restart: unless-stopped
     # Host-root access is required for ZFS ioctls and snapshot automounts.
     user: "0:0"
     privileged: true
     userns_mode: host
     devices:
       - /dev/zfs:/dev/zfs:rwm
-    environment:
-      NASB_ZFS_DATASET: *dataset
-      NASB_ZFS_MOCK: "false"
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        nasbackup --config /config/config.toml zfs check
-        exec nasbackup --config /config/config.toml serve --host 0.0.0.0 --port 8787
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
+      - /mnt/tank/nasbackup-state:/config/data
+      - /mnt/tank/nasbackup-restore:/restore
+      # dataset 1
       - type: bind
-        source: *data
-        target: /config/data
-        bind: {create_host_path: false}
-      - type: bind
-        source: *restore
-        target: /restore
-        bind: {create_host_path: false}
-      - type: bind
-        source: *source
-        target: *source
+        source: /mnt/tank/photos
+        target: /mnt/tank/photos
         read_only: true
         bind:
           create_host_path: false
-          # Snapshots are automounted by the host ZFS kernel module's mount helper.
-          # The host dataset mount must be shared to propagate them into the container.
+          propagation: rslave
+      # dataset 2 (copy this block for each additional dataset)
+      - type: bind
+        source: /mnt/tank/documents
+        target: /mnt/tank/documents
+        read_only: true
+        bind:
+          create_host_path: false
           propagation: rslave
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4)"]

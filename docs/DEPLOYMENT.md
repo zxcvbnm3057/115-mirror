@@ -19,7 +19,36 @@ install -d -m 0700 /mnt/tank/nasbackup-state /mnt/tank/nasbackup-restore
 
 ## 2. 填写 Compose
 
-在 [docker-compose.yml](../docker-compose.yml) 的 `x-nasbackup` 填写 `dataset`、`source`、`data`、`restore`。`source` 必须等于 ZFS 报告的实际挂载点。镜像从 Debian 13 安装 [zfsutils-linux](https://packages.debian.org/trixie/zfsutils-linux) 用户态二进制包；内核模块由 TrueNAS 宿主提供。
+直接编辑 [docker-compose.yml](../docker-compose.yml) 的 `volumes`；不再使用变量或 YAML 锚点。
+
+- `/mnt/tank/nasbackup-state:/config/data`：状态、索引、密钥和日志。
+- `/mnt/tank/nasbackup-restore:/restore`：恢复目标。
+- 每个 dataset 一个 `bind` 块；`target` 必须等于 ZFS 报告的实际挂载点；`propagation: rslave` 用于把宿主的快照自动挂载传播进容器。
+- 多个 dataset 可以独立增删，互不影响；每个任务在 Web 中选择自己的 dataset。
+
+示例：
+
+```yaml
+volumes:
+  - /mnt/tank/nasbackup-state:/config/data
+  - /mnt/tank/nasbackup-restore:/restore
+  - type: bind
+    source: /mnt/tank/photos
+    target: /mnt/tank/photos
+    read_only: true
+    bind:
+      create_host_path: false
+      propagation: rslave
+  - type: bind
+    source: /mnt/tank/documents
+    target: /mnt/tank/documents
+    read_only: true
+    bind:
+      create_host_path: false
+      propagation: rslave
+```
+
+镜像从 Debian 13 安装 [zfsutils-linux](https://packages.debian.org/trixie/zfsutils-linux) 用户态二进制包；内核模块由 TrueNAS 宿主提供。
 
 ## 2.1 拉取预构建镜像（无需源码）
 
@@ -48,7 +77,7 @@ docker compose pull
 docker compose up -d
 # 仅从源码本地构建时：docker compose build && docker compose up -d
 docker compose logs --tail 100 nasbackup
-docker compose exec nasbackup nasbackup --config /config/config.toml zfs check
+docker compose exec nasbackup nasbackup --config /config/config.toml zfs check --dataset tank/photos
 ```
 
 **TrueNAS 宿主管理员 Shell，项目目录。** 停止服务。

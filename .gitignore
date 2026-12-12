@@ -22,3 +22,5 @@ token.yaml
 config/config.ui-test.toml
 artifacts/
 *.egg-info/
+build/
+dist/
