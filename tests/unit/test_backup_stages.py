@@ -4,6 +4,7 @@ from app.backup.stages import (
     SpoolQueue,
     StageTracker,
     UploadBufferController,
+    available_cpu_count,
 )
 
 MIB = 1024 * 1024
@@ -114,3 +115,7 @@ def test_adaptive_block_size_uses_speed_and_latency():
     assert blocks.update(10 * MIB, 1.0) == int(10 * MIB * (2.0 + 4.0))
     clock[0] = 9.0
     assert blocks.update(0.1 * MIB, 0.0) == 1 * MIB
+
+
+def test_available_cpu_count_is_positive():
+    assert available_cpu_count() >= 1

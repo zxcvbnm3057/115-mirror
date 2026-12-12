@@ -19,7 +19,9 @@ import secrets
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -32,6 +34,7 @@ from app.backup.stages import (
     SpoolQueue,
     StageTracker,
     UploadBufferController,
+    available_cpu_count,
 )
 from app.config import Settings
 from app.crypto.file import (
@@ -96,6 +99,7 @@ class _PreparedContent:
     fingerprint: Any
     header: bytes
     cipher_size: int
+    segments: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,8 +224,13 @@ class BackupExecutor:
         self._stages = StageTracker()
         self._prepared_queue: SpoolQueue | None = None
         self._producer_thread: threading.Thread | None = None
+        self._hash_pool: ThreadPoolExecutor | None = None
+        self._hash_workers = 1
         self._pipeline_stop = threading.Event()
         self._pipeline_error: BaseException | None = None
+        self._scan_complete = False
+        self._expected_upload_bytes = 0
+        self._expected_lock = threading.Lock()
         self._last_progress_emit = 0.0
         with contextlib.suppress(Exception):
             self._faulted_objects = {
@@ -257,7 +266,11 @@ class BackupExecutor:
                 else:
                     scan = stages["SCAN_HASH"]
                     done, total = scan["done"], scan["total"] or scan["done"]
-        metrics = {"stages": stages}
+        metrics = {
+            "stages": stages,
+            "scan_complete": self._scan_complete,
+            "expected_upload_bytes": self._expected_upload_bytes,
+        }
         try:
             self.progress(phase, done, total, message, metrics=metrics)
         except TypeError:
@@ -650,10 +663,22 @@ class BackupExecutor:
                     self.settings.resources.buffer_bytes, 16 * 1024 * 1024
                 ),
             )
+        segments: tuple[int, ...] | None = None
+        if self.split_enabled:
+            target = max(self._block_target(), BLOCK_HEADER_SIZE + 1)
+            nominal = target - BLOCK_HEADER_SIZE
+            remaining = prepared.size
+            lengths: list[int] = []
+            while remaining > 0:
+                length = min(remaining, jittered_size(nominal, self.split_jitter))
+                lengths.append(length)
+                remaining -= length
+            segments = tuple(lengths)
         return _PreparedContent(
             fingerprint=fingerprint,
             header=prepared.header_bytes,
             cipher_size=prepared.size,
+            segments=segments,
         )
 
     def _content_for_prepared(
@@ -683,6 +708,12 @@ class BackupExecutor:
                 and existing.plaintext_blake3 == fingerprint.blake3
             ):
                 self.reused_contents += 1
+                with self._expected_lock:
+                    self._expected_upload_bytes = max(
+                        0, self._expected_upload_bytes - prepared.cipher_size
+                    )
+                if self._scan_complete:
+                    self._sync_upload_total()
                 return old.content_id
         if self.repo_key is None:
             raise ValidationError(
@@ -745,6 +776,7 @@ class BackupExecutor:
             header=header_raw,
             cipher_size=cipher_size,
             fingerprint=fingerprint,
+            segments=prepared.segments,
         )
         self._stage("PACK", add=cipher_size)
         return content_id
@@ -758,6 +790,7 @@ class BackupExecutor:
         header: bytes,
         cipher_size: int,
         fingerprint: Any,
+        segments: tuple[int, ...] | None = None,
     ) -> None:
         FileHeader.decode(header)
         plaintext = _file_source(path)
@@ -782,23 +815,32 @@ class BackupExecutor:
                 segment_specs=[(content_id, 0, 0, 0, source.size)],
             )
             return
-        segment_no = 0
         offset = 0
-        target = self._block_target()
-        nominal = target - BLOCK_HEADER_SIZE
-        while offset < source.size:
-            length = min(
-                source.size - offset,
-                jittered_size(nominal, self.split_jitter),
-            )
+        lengths = list(segments or ())
+        if not lengths:
+            target = self._block_target()
+            nominal = target - BLOCK_HEADER_SIZE
+            while offset < source.size:
+                lengths.append(
+                    min(
+                        source.size - offset,
+                        jittered_size(nominal, self.split_jitter),
+                    )
+                )
+                offset += lengths[-1]
+        offset = 0
+        for segment_no, length in enumerate(lengths):
+            if length <= 0 or offset + length > source.size:
+                raise IntegrityError("prepared split segment exceeds file ciphertext")
             self._enqueue_block(
                 index,
                 members=[BlockMember(source, offset, length, offset)],
                 contents=[content],
                 segment_specs=[(content_id, segment_no, offset, 0, length)],
             )
-            segment_no += 1
             offset += length
+        if offset != source.size:
+            raise IntegrityError("prepared split segments do not cover file ciphertext")
 
     def _incremental_candidates(
         self, previous: SnapshotRecord, snapshot: Any, root: Path,
@@ -940,12 +982,22 @@ class BackupExecutor:
     def _start_pipeline(self, scan_iterator: Any, *, scan_total: int = 0) -> None:
         self._pipeline_stop.clear()
         self._pipeline_error = None
+        self._hash_workers = available_cpu_count()
+        self._hash_pool = ThreadPoolExecutor(
+            max_workers=self._hash_workers,
+            thread_name_prefix=f"nasb-hash-{self.repo_id[:8]}",
+        )
         self._prepared_queue = SpoolQueue(
             self.work_dir / f"producer-{uuid.uuid4().hex}.spool"
         )
         self._stages.start("SCAN_HASH")
         if scan_total:
             self._stages.update("SCAN_HASH", message=f"0 / {scan_total} 项")
+        logger.info(
+            "scan/hash pipeline uses %d worker(s) on %s",
+            self._hash_workers,
+            "all available CPUs",
+        )
         self._producer_thread = threading.Thread(
             target=self._scan_hash_worker,
             args=(scan_iterator,),
@@ -955,31 +1007,85 @@ class BackupExecutor:
         self._producer_thread.start()
         self._report("PROCESSING", force=True)
 
+    def _hash_entry(self, item: Any) -> _PreparedContent | None:
+        prepared = self._prepare_entry(item)
+        if prepared is not None:
+            self._stages.update("SCAN_HASH", add=prepared.cipher_size)
+            with self._expected_lock:
+                self._expected_upload_bytes += prepared.cipher_size
+            self._report("PROCESSING")
+        return prepared
+
+    def _sync_upload_total(self, *, force: bool = False) -> None:
+        """Publish the now-known upload byte total and let the UI show ETA."""
+        with self._expected_lock:
+            expected = self._expected_upload_bytes
+        current = self._stages.snapshot()["UPLOAD"]["done"]
+        self._stages.update("UPLOAD", total=max(expected, current))
+        self._report("PROCESSING", force=force)
+
     def _scan_hash_worker(self, scan_iterator: Any) -> None:
-        """Scan and hash continuously; network backpressure never reaches it."""
+        """Walk the tree and hash files concurrently; output order is preserved."""
         assert self._prepared_queue is not None
+        assert self._hash_pool is not None
         count = 0
+        pending: deque[tuple[Any, Future[Any] | None]] = deque()
+        limit = max(2, self._hash_workers * 2)
+
+        def write_one() -> None:
+            item, future = pending.popleft()
+            prepared = future.result() if future is not None else None
+            self._prepared_queue.put((item, prepared))
+
         try:
             for item in scan_iterator:
                 if self._pipeline_stop.is_set():
                     return
                 self._wait_if_paused()
-                prepared = self._prepare_entry(item)
-                self._prepared_queue.put((item, prepared))
-                if prepared is not None:
-                    self._stages.update("SCAN_HASH", add=prepared.cipher_size)
+                if item.entry_type == "FILE" and item.size > 0:
+                    future = self._hash_pool.submit(self._hash_entry, item)
+                else:
+                    future = None
+                pending.append((item, future))
+                if len(pending) >= limit:
+                    write_one()
                 if item.entry_type == "FILE":
                     count += 1
                 self._stages.update("SCAN_HASH", message=f"{count} 项")
                 self._report("PROCESSING")
+            while pending:
+                write_one()
             self._stages.finish("SCAN_HASH", message=f"{count} 项")
-            self._report("PROCESSING", force=True)
+            self._scan_complete = True
+            self._sync_upload_total(force=True)
             self._prepared_queue.finish()
         except BaseException as exc:  # noqa: BLE001 - forwarded to the packer
             self._pipeline_error = exc
             self._stages.fail(str(exc))
             if self._prepared_queue is not None:
                 self._prepared_queue.finish()
+
+    def _iter_prepared(self):
+        assert self._prepared_queue is not None
+        while True:
+            payload = self._prepared_queue.get()
+            if payload is None:
+                if self._pipeline_error is not None:
+                    raise self._pipeline_error
+                return
+            yield payload
+
+    def _stop_pipeline(self) -> None:
+        self._pipeline_stop.set()
+        if self._prepared_queue is not None:
+            self._prepared_queue.close()
+        if self._hash_pool is not None:
+            self._hash_pool.shutdown(wait=False, cancel_futures=True)
+            self._hash_pool = None
+        if self._producer_thread is not None:
+            self._producer_thread.join(timeout=15)
+        self._producer_thread = None
+        self._prepared_queue = None
 
     def _iter_prepared(self):
         assert self._prepared_queue is not None
@@ -1052,7 +1158,6 @@ class BackupExecutor:
         # written after the uploader has verified the object so the candidate
         # index never references an unverified object.
         index.upsert_file_contents(contents)
-        self._stages.update("UPLOAD", add_total=block.size)
         job = (block, object_id, segment_specs)
         # A full byte budget blocks the packer; scanning/hashing keeps running
         # until the prepared metadata queue itself reaches its memory cap.

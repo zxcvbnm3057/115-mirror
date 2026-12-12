@@ -189,7 +189,7 @@ def test_backup_reports_independent_stage_progress(env):
 
     def progress(phase, done, total, message, *, metrics=None):
         if metrics and "stages" in metrics:
-            updates.append(metrics["stages"])
+            updates.append(metrics)
 
     executor = BackupExecutor(
         repo_id="backuprepo",
@@ -209,12 +209,15 @@ def test_backup_reports_independent_stage_progress(env):
     executor.run()
     assert updates
     last = updates[-1]
-    assert set(last) == {"SCAN_HASH", "PACK", "UPLOAD"}
-    assert last["SCAN_HASH"]["done"] > 0
-    assert "2 项" in last["SCAN_HASH"]["message"]
-    assert last["PACK"]["done"] > 0
-    assert last["UPLOAD"]["done"] == last["UPLOAD"]["total"] > 0
-    assert last["UPLOAD"]["state"] == "done"
+    stages = last["stages"]
+    assert set(stages) == {"SCAN_HASH", "PACK", "UPLOAD"}
+    assert last["scan_complete"] is True
+    assert last["expected_upload_bytes"] > 0
+    assert stages["SCAN_HASH"]["done"] > 0
+    assert "2 项" in stages["SCAN_HASH"]["message"]
+    assert stages["PACK"]["done"] > 0
+    assert stages["UPLOAD"]["done"] == stages["UPLOAD"]["total"] > 0
+    assert stages["UPLOAD"]["state"] == "done"
 
 
 def _live_tree(env):

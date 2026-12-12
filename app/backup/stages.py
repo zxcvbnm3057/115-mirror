@@ -8,6 +8,7 @@ adapts to the measured upload egress and queue wait time.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import pickle
 import threading
@@ -17,6 +18,30 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def available_cpu_count() -> int:
+    """Return CPUs usable by this container, including cgroup quota/affinity."""
+    counts = [os.cpu_count() or 1]
+    with contextlib.suppress(AttributeError, OSError):
+        counts.append(len(os.sched_getaffinity(0)))
+    try:
+        raw = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if raw and raw[0] != "max":
+            quota, period = int(raw[0]), int(raw[1])
+            if quota > 0 and period > 0:
+                counts.append(math.ceil(quota / period))
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+        period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+        if quota > 0 and period > 0:
+            counts.append(math.ceil(quota / period))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(counts))
+
 
 STAGE_ORDER = ("SCAN_HASH", "PACK", "UPLOAD")
 STAGE_LABELS = {
@@ -268,22 +293,27 @@ class AdaptiveBlockSize:
         self._now = now
         self._target = self.max_bytes
         self._last_adjust = now()
+        self._lock = threading.Lock()
 
     @property
     def target_bytes(self) -> int:
-        return self._target
+        with self._lock:
+            return self._target
 
     def update(self, upload_bps: float, latency_seconds: float) -> int:
-        if upload_bps <= 0:
+        with self._lock:
+            if upload_bps <= 0:
+                return self._target
+            now = self._now()
+            if now - self._last_adjust < self._adjust_interval:
+                return self._target
+            self._last_adjust = now
+            seconds = self.base_seconds + self.latency_factor * max(
+                0.0, latency_seconds
+            )
+            target = int(upload_bps * seconds)
+            self._target = max(self.min_bytes, min(self.max_bytes, target))
             return self._target
-        now = self._now()
-        if now - self._last_adjust < self._adjust_interval:
-            return self._target
-        self._last_adjust = now
-        seconds = self.base_seconds + self.latency_factor * max(0.0, latency_seconds)
-        target = int(upload_bps * seconds)
-        self._target = max(self.min_bytes, min(self.max_bytes, target))
-        return self._target
 
 
 class ByteUploadQueue:

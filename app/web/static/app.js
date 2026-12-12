@@ -240,25 +240,32 @@
         return progressCell(job);
       }
       const stages = job.metrics.stages;
+      const scanComplete = job.metrics.scan_complete === true;
       return `<div class="stage-list">` + stageOrder.map((key) => {
         const stage = stages[key] || {};
         const done = Number(stage.done || 0);
         const total = Number(stage.total || 0);
         const state = stage.state || "pending";
         const pct = total > 0 ? Math.max(0, Math.min(100, Math.floor((done * 100) / total))) : 0;
+        const uploadWaitingTotal = key === "UPLOAD" && !scanComplete;
         let meta = "等待中";
-        if (stage.unit === "entries") {
+        if (uploadWaitingTotal) {
+          meta = `已上传 ${fmtBytes(done)} · 计算中`;
+        } else if (stage.unit === "entries") {
           meta = total > 0 ? `${done} / ${total} 项 · ${pct}%` : `${done} 项`;
         } else if (total > 0 && done < total) meta = `${fmtBytes(done)} / ${fmtBytes(total)} · ${pct}%`;
         else if (total > 0) meta = `${fmtBytes(done)}（完成）`;
         else if (done > 0) meta = `${fmtBytes(done)}（进行中）`;
         else if (state === "done") meta = "完成";
         if (stage.rate_bps > 0 && state === "running" && stage.unit === "bytes") meta += ` · ${fmtBytes(stage.rate_bps)}/s`;
+        if (key === "UPLOAD" && scanComplete && stage.eta_seconds !== null && stage.eta_seconds !== undefined) {
+          meta += ` · 剩余 ${fmtEta(stage.eta_seconds)}`;
+        }
         if (stage.message) meta += ` · ${esc(stage.message)}`;
         return `<div class="stage-row stage-${esc(state)}">` +
           `<span class="stage-name">${esc(stage.label || stageLabels[key] || key)}</span>` +
           `<span class="stage-meta">${meta}</span>` +
-          `<progress class="stage-progress" max="100"${total > 0 ? ` value="${pct}"` : ""}></progress>` +
+          `<progress class="stage-progress" max="100"${total > 0 && !uploadWaitingTotal ? ` value="${pct}"` : ""}></progress>` +
           `</div>`;
       }).join("") + `</div>`;
     };
@@ -271,8 +278,18 @@
     };
     const rateCell = (job) => {
       const upload = job.kind === "backup" ? job.metrics?.stages?.UPLOAD : null;
+      const scanComplete = job.kind !== "backup" || job.metrics?.scan_complete === true;
       const rate = upload && upload.rate_bps > 0 ? upload.rate_bps : job.rate_bps;
-      if (!rate || rate <= 0) return "—";
+      if (job.kind === "backup" && !scanComplete) {
+        const uploadRate = rate > 0 ? `上传 ${esc(fmtBytes(rate))}/s<br>` : "";
+        return `${uploadRate}<span class="muted">预计剩余 计算中</span>`;
+      }
+      if (!rate || rate <= 0) {
+        if (job.kind === "backup") {
+          return `<span class="muted">预计剩余 计算中</span>`;
+        }
+        return "—";
+      }
       const direction = job.kind === "backup" ? "上传" : job.kind === "restore" ? "下载" : "速率";
       let text = `${esc(direction)} ${esc(fmtBytes(rate))}/s`;
       let eta = job.eta_seconds;
@@ -281,6 +298,8 @@
       }
       if (eta !== null && eta !== undefined) {
         text += `<br><span class="muted">剩余 ${esc(fmtEta(eta))}</span>`;
+      } else if (job.kind === "backup" && scanComplete) {
+        text += `<br><span class="muted">预计剩余 计算中</span>`;
       }
       return text;
     };

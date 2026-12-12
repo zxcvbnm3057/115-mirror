@@ -4,6 +4,7 @@
 {% block content %}
 {% macro backup_stages(job) -%}
   {% set stages = (job.metrics or {}).get('stages') or {} %}
+  {% set scan_complete = (job.metrics or {}).get('scan_complete', false) %}
   {% if stages %}
   <div class="stage-list">
     {% for key in ['SCAN_HASH', 'PACK', 'UPLOAD'] %}
@@ -12,10 +13,13 @@
       {% set total = stage.get('total', 0) %}
       {% set state = stage.get('state', 'pending') %}
       {% set pct = ((done * 100) // total) if total and total > 0 else 0 %}
+      {% set upload_waiting_total = key == 'UPLOAD' and not scan_complete %}
       <div class="stage-row stage-{{ state }}">
         <span class="stage-name">{{ stage.get('label', key) }}</span>
         <span class="stage-meta">
-          {% if stage.get('unit') == 'entries' %}
+          {% if upload_waiting_total %}
+            已上传 {{ ui.bytesize(done) }} · 计算中
+          {% elif stage.get('unit') == 'entries' %}
             {% if total %}{{ done }} / {{ total }} 项 · {{ pct }}%
             {% else %}{{ done }} 项{% endif %}
           {% elif total and done < total %}{{ ui.bytesize(done) }} / {{ ui.bytesize(total) }} · {{ pct }}%
@@ -23,8 +27,9 @@
           {% elif state == 'done' %}完成
           {% else %}等待中{% endif %}
           {% if stage.get('rate_bps') and stage.get('state') == 'running' and stage.get('unit') == 'bytes' %} · {{ ui.bytesize(stage.rate_bps) }}/s{% endif %}
+          {% if key == 'UPLOAD' and scan_complete and stage.get('eta_seconds') is not none %} · 剩余 {{ stage.eta_seconds | duration }}{% endif %}
         </span>
-        <progress class="stage-progress" max="100"{% if total %} value="{{ pct }}"{% endif %}></progress>
+        <progress class="stage-progress" max="100"{% if total and not upload_waiting_total %} value="{{ pct }}"{% endif %}></progress>
       </div>
     {% endfor %}
   </div>
@@ -58,9 +63,14 @@
           {% endif %}
         </td>
         <td class="small">
-          {% if job.rate_bps and job.rate_bps > 0 %}
+          {% set upload_stage = ((job.metrics or {}).get('stages') or {}).get('UPLOAD') %}
+          {% set scan_complete = (job.metrics or {}).get('scan_complete', false) %}
+          {% if job.kind == 'backup' and not scan_complete %}
+            {% if upload_stage and upload_stage.get('rate_bps') %}{{ ui.bytesize(upload_stage.rate_bps) }}/s<br>{% endif %}<span class="muted">预计剩余 计算中</span>
+          {% elif job.rate_bps and job.rate_bps > 0 %}
             {{ '上传' if job.kind == 'backup' else '下载' if job.kind == 'restore' else '速率' }} {{ job.rate_bps | sizeformat }}/s
             {% if job.eta_seconds is not none %}<br><span class="muted">剩余 {{ job.eta_seconds | duration }}</span>{% endif %}
+          {% elif job.kind == 'backup' %}<span class="muted">预计剩余 计算中</span>
           {% else %}—{% endif %}
         </td>
         <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
