@@ -1848,9 +1848,46 @@ def audit_page(request: Request, limit: int = 300):
 
 
 @router.get("/alerts", response_class=HTMLResponse)
-def alerts_page(request: Request, limit: int = 200):
+def alerts_page(
+    request: Request,
+    severity: str = "attention",
+    event: str = "",
+    repo: str = "",
+    range: str = "7d",
+    q: str = "",
+    page: int = 1,
+):
     ctx = context(request)
-    return render(request, "alerts.html", alerts=ctx.alerts.tail(limit))
+    range_seconds = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": 0}
+    range_key = range if range in range_seconds else "7d"
+    seconds = range_seconds[range_key]
+    since_ns = (time.time_ns() - seconds * 1_000_000_000) if seconds else 0
+    result = ctx.alerts.search(
+        severity=severity,
+        event=event,
+        repo_id=repo,
+        since_ns=since_ns,
+        q=q,
+        page=page,
+    )
+    return render(
+        request,
+        "alerts.html",
+        result=result,
+        filters={
+            "severity": severity or "attention",
+            "event": event,
+            "repo": repo,
+            "range": range_key,
+            "q": q,
+        },
+        range_options=[
+            ("24h", "最近 24 小时"),
+            ("7d", "最近 7 天"),
+            ("30d", "最近 30 天"),
+            ("all", "全部时间"),
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,19 +1,103 @@
 {% extends "base.html" %}
 {% block title %}告警 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>告警</h1><p class="muted">查看需要关注的备份和维护事件。可在<a href="/settings">设置</a>中配置告警推送与邮件通知。</p></div></div>
+{% set severity_labels = {'CRITICAL': '严重', 'ERROR': '错误', 'WARNING': '警告', 'INFO': '信息'} %}
+{% set event_labels = {
+  'BACKUP_COMPLETED': '备份完成', 'BACKUP_FAILED': '备份失败',
+  'BACKUP_REJECTED': '备份被拒绝', 'JOB_FAILED': '任务失败',
+  'JOB_CRASHED': '任务异常退出', 'REMOTE_INTEGRITY': '远端完整性异常',
+  'SCHEDULE_INVALID': '计划无效', 'SMTP_TEST': 'SMTP 测试'
+} %}
+{% set severity_options = [
+  ('attention', '需要关注'), ('CRITICAL', '严重'), ('ERROR', '错误'),
+  ('WARNING', '警告'), ('INFO', '信息'), ('all', '全部')
+] %}
+<div class="page-head"><div><h1>告警</h1><p class="muted">只显示需要处理的事件；相同事件、仓库和消息会自动合并。可在<a href="/settings">设置</a>中配置告警推送与邮件通知。</p></div></div>
+
+<div class="stat-grid">
+  <div class="stat"><span>当前范围</span><strong>{{ result.summary.total }}</strong><small class="muted">条记录</small></div>
+  <div class="stat"><span>需要关注</span><strong>{{ result.summary.attention }}</strong><small class="muted">严重 / 错误 / 警告</small></div>
+  <div class="stat"><span>严重</span><strong>{{ result.summary.CRITICAL }}</strong></div>
+  <div class="stat"><span>错误</span><strong>{{ result.summary.ERROR }}</strong></div>
+  <div class="stat"><span>警告</span><strong>{{ result.summary.WARNING }}</strong></div>
+  <div class="stat"><span>信息</span><strong>{{ result.summary.INFO }}</strong><small class="muted">默认不显示</small></div>
+</div>
+
 <section class="panel">
-  <div class="table-wrap"><table>
-    <thead><tr><th>时间</th><th>事件</th><th>级别</th><th>仓库</th><th>信息</th><th>详情</th></tr></thead>
+  <form method="get" action="/alerts" class="alert-filters">
+    <div class="form-field">
+      <label>级别
+        <select name="severity">
+          {% for value, label in severity_options %}<option value="{{ value }}" {% if filters.severity == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="form-field">
+      <label>时间范围
+        <select name="range">
+          {% for value, label in range_options %}<option value="{{ value }}" {% if filters.range == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="form-field">
+      <label>事件
+        <select name="event">
+          <option value="">全部事件</option>
+          {% for event, count in result.event_options %}<option value="{{ event }}" {% if filters.event == event %}selected{% endif %}>{{ event_labels.get(event, event) }}（{{ count }}）</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="form-field">
+      <label>仓库
+        <select name="repo">
+          <option value="">全部仓库</option>
+          {% for repo, count in result.repo_options %}<option value="{{ repo }}" {% if filters.repo == repo %}selected{% endif %}>{{ repo }}（{{ count }}）</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="form-field alert-search">
+      <label>搜索<input name="q" value="{{ filters.q }}" placeholder="事件、消息、仓库或详情"></label>
+    </div>
+    <div class="alert-filter-actions">
+      <button class="primary" type="submit">筛选</button>
+      <a class="button" href="/alerts">重置</a>
+    </div>
+  </form>
+  <p class="field-help">共 {{ result.total_groups }} 组（{{ result.total_entries }} 条）结果。列表按最近发生时间倒序，重复项已合并。</p>
+</section>
+
+<section class="panel">
+  <div class="table-wrap"><table class="alert-table">
+    <thead><tr><th>最近时间</th><th>级别</th><th>事件</th><th>仓库</th><th>信息</th><th>次数</th><th>详情</th></tr></thead>
     <tbody>
-    {% for a in alerts %}<tr>
-      <td class="small">{{ a.ts_ns | dtformat }}</td>
-      <td><code>{{ a.event }}</code></td>
-      <td><span class="badge {{ a.severity | lower }}">{{ a.severity }}</span></td>
-      <td>{{ a.repo_id }}</td><td>{{ a.message }}</td>
-      <td class="tiny"><code>{{ a.details | tojson }}</code></td>
-    </tr>{% else %}<tr><td colspan="6" class="muted">暂无告警记录。出现需要关注的事件时会在这里显示。</td></tr>{% endfor %}
+    {% for a in result['items'] %}
+      <tr>
+        <td class="small">
+          {{ a.last_ts_ns | dtformat }}
+          {% if a.count > 1 %}<br><span class="muted tiny">首次 {{ a.first_ts_ns | dtformat }}</span>{% endif %}
+        </td>
+        <td><span class="badge {{ a.severity | lower }}">{{ severity_labels.get(a.severity, a.severity) }}</span></td>
+        <td><span class="alert-event">{{ event_labels.get(a.event, a.event) }}</span><br><code class="tiny">{{ a.event }}</code></td>
+        <td>{{ a.repo_id or '-' }}</td>
+        <td class="alert-message">{{ a.message }}</td>
+        <td><span class="count-pill">×{{ a.count }}</span></td>
+        <td>
+          {% if a.details %}
+          <details class="alert-details"><summary>查看</summary><pre>{{ a.details | tojson(indent=2) }}</pre></details>
+          {% else %}<span class="muted small">-</span>{% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="muted">当前筛选范围没有需要关注的告警。可以切换级别或时间范围查看。</td></tr>
+    {% endfor %}
     </tbody>
   </table></div>
+  {% if result.pages > 1 %}
+  <div class="pager">
+    {% if result.page > 1 %}<a class="button" href="{{ request.url.include_query_params(page=result.page - 1) }}">上一页</a>{% endif %}
+    <span class="muted small">第 {{ result.page }} / {{ result.pages }} 页</span>
+    {% if result.page < result.pages %}<a class="button" href="{{ request.url.include_query_params(page=result.page + 1) }}">下一页</a>{% endif %}
+  </div>
+  {% endif %}
 </section>
 {% endblock %}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import smtplib
 import ssl
@@ -22,6 +23,9 @@ from app.utils.redact import redact
 from app.utils.time import utc_now_ns
 
 logger = logging.getLogger(__name__)
+
+SEVERITY_ORDER = ("CRITICAL", "ERROR", "WARNING", "INFO")
+ATTENTION_SEVERITIES = frozenset({"CRITICAL", "ERROR", "WARNING"})
 
 
 class AlertService:
@@ -204,20 +208,22 @@ class AlertService:
         except Exception as exc:  # noqa: BLE001 - alerting is best effort
             logger.warning("alert webhook delivery failed: %s", type(exc).__name__)
 
-    def tail(self, limit: int = 100) -> list[dict[str, Any]]:
+    def _read_recent(
+        self, *, max_bytes: int = 4 * 1024 * 1024, max_entries: int = 5000
+    ) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        with self.path.open("rb") as handle:
+        with self._lock, self.path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
-            position = max(0, size - 128 * 1024)
+            position = max(0, size - max_bytes)
             handle.seek(position)
             raw = handle.read()
         if position > 0:
             newline = raw.find(b"\n")
             raw = raw[newline + 1 :] if newline >= 0 else b""
         entries: list[dict[str, Any]] = []
-        for line in raw.splitlines()[-max(1, min(limit, 1000)) :]:
+        for line in raw.splitlines()[-max_entries:]:
             try:
                 value = json.loads(line)
             except json.JSONDecodeError:
@@ -225,3 +231,131 @@ class AlertService:
             if isinstance(value, dict):
                 entries.append(value)
         return entries
+
+    def tail(self, limit: int = 100) -> list[dict[str, Any]]:
+        return self._read_recent(max_bytes=128 * 1024, max_entries=max(1, min(limit, 1000)))
+
+    def search(
+        self,
+        *,
+        severity: str = "attention",
+        event: str = "",
+        repo_id: str = "",
+        since_ns: int = 0,
+        q: str = "",
+        page: int = 1,
+        per_page: int = 50,
+    ) -> dict[str, Any]:
+        """Return grouped, filtered alert groups for the console page."""
+        per_page = max(1, min(int(per_page), 200))
+        entries = self._read_recent()
+        if since_ns:
+            entries = [
+                item
+                for item in entries
+                if int(item.get("ts_ns") or 0) >= int(since_ns)
+            ]
+
+        summary: dict[str, int] = {key: 0 for key in SEVERITY_ORDER}
+        event_counts: dict[str, int] = {}
+        repo_counts: dict[str, int] = {}
+        for item in entries:
+            level = str(item.get("severity") or "INFO").upper()
+            if level not in summary:
+                level = "INFO"
+            summary[level] += 1
+            event_name = str(item.get("event") or "-")
+            event_counts[event_name] = event_counts.get(event_name, 0) + 1
+            repo = str(item.get("repo_id") or "")
+            if repo:
+                repo_counts[repo] = repo_counts.get(repo, 0) + 1
+        summary["attention"] = sum(summary[key] for key in ATTENTION_SEVERITIES)
+        summary["total"] = len(entries)
+
+        event_filter = (event or "").strip()
+        repo_filter = (repo_id or "").strip()
+        query = (q or "").strip().casefold()
+        severity_filter = (severity or "attention").strip().upper()
+
+        filtered: list[dict[str, Any]] = []
+        for item in entries:
+            level = str(item.get("severity") or "INFO").upper()
+            if level not in summary:
+                level = "INFO"
+            if severity_filter not in {"", "ALL"}:
+                if severity_filter == "ATTENTION" and level not in ATTENTION_SEVERITIES:
+                    continue
+                if severity_filter not in {"ATTENTION"} and level != severity_filter:
+                    continue
+            if event_filter and str(item.get("event") or "") != event_filter:
+                continue
+            if repo_filter and str(item.get("repo_id") or "") != repo_filter:
+                continue
+            if query:
+                haystack = " ".join(
+                    [
+                        str(item.get("event") or ""),
+                        str(item.get("message") or ""),
+                        str(item.get("repo_id") or ""),
+                        json.dumps(item.get("details") or {}, ensure_ascii=False),
+                    ]
+                ).casefold()
+                if query not in haystack:
+                    continue
+            filtered.append(item)
+
+        groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for item in filtered:
+            level = str(item.get("severity") or "INFO").upper()
+            if level not in summary:
+                level = "INFO"
+            key = (
+                str(item.get("event") or "-"),
+                str(item.get("repo_id") or ""),
+                level,
+                str(item.get("message") or ""),
+            )
+            ts_ns = int(item.get("ts_ns") or 0)
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "event": key[0],
+                    "repo_id": key[1],
+                    "severity": key[2],
+                    "message": key[3],
+                    "count": 0,
+                    "first_ts_ns": ts_ns,
+                    "last_ts_ns": ts_ns,
+                    "details": item.get("details") or {},
+                }
+                groups[key] = group
+            group["count"] += 1
+            group["first_ts_ns"] = min(group["first_ts_ns"], ts_ns)
+            if ts_ns >= group["last_ts_ns"]:
+                group["last_ts_ns"] = ts_ns
+                group["details"] = item.get("details") or {}
+
+        ordered = sorted(
+            groups.values(),
+            key=lambda item: (item["last_ts_ns"], item["first_ts_ns"]),
+            reverse=True,
+        )
+        total_groups = len(ordered)
+        pages = max(1, math.ceil(total_groups / per_page))
+        page = max(1, min(int(page), pages))
+        start = (page - 1) * per_page
+        return {
+            "items": ordered[start : start + per_page],
+            "summary": summary,
+            "event_options": sorted(
+                event_counts.items(), key=lambda item: (-item[1], item[0])
+            ),
+            "repo_options": sorted(
+                repo_counts.items(), key=lambda item: (-item[1], item[0])
+            ),
+            "total_groups": total_groups,
+            "total_entries": len(filtered),
+            "page": page,
+            "pages": pages,
+            "per_page": per_page,
+        }

@@ -623,3 +623,24 @@ def test_running_websocket_streams_progress(web):
         payload = websocket.receive_json()
     assert "jobs" in payload
     assert "sent_at" in payload
+
+
+def test_alerts_page_groups_and_defaults_to_attention(web):
+    client = web["client"]
+    alerts = web["app"].state.context.alerts
+    alerts.emit("BACKUP_FAILED", severity="ERROR", repo_id="repo-a", message="disk full")
+    alerts.emit("BACKUP_FAILED", severity="ERROR", repo_id="repo-a", message="disk full")
+    alerts.emit("SCHEDULE_INVALID", severity="WARNING", repo_id="repo-b", message="bad cron")
+    alerts.emit("BACKUP_COMPLETED", severity="INFO", repo_id="repo-a", message="backup completed")
+
+    page = client.get("/alerts")
+    assert page.status_code == 200
+    assert "disk full" in page.text
+    assert "bad cron" in page.text
+    assert "backup completed" not in page.text.lower()
+    assert "×2" in page.text
+    assert "需要关注" in page.text
+
+    all_page = client.get("/alerts", params={"severity": "all", "range": "all"})
+    assert all_page.status_code == 200
+    assert "backup completed" in all_page.text.lower()
