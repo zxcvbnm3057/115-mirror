@@ -193,7 +193,9 @@ class AlertService:
                     server.quit()
             return True
         except Exception as exc:  # noqa: BLE001 - alerting is best effort
-            logger.warning("SMTP alert delivery failed: %s", type(exc).__name__)
+            logger.warning(
+                "SMTP alert delivery failed: %s: %s", type(exc).__name__, exc
+            )
             return False
 
     def _post(self, url: str, entry: dict[str, Any]) -> None:
@@ -203,10 +205,14 @@ class AlertService:
             )
             if response.status_code >= 400:
                 logger.warning(
-                    "alert webhook returned HTTP %s", response.status_code
+                    "alert webhook returned HTTP %s: %s",
+                    response.status_code,
+                    response.text[:300],
                 )
         except Exception as exc:  # noqa: BLE001 - alerting is best effort
-            logger.warning("alert webhook delivery failed: %s", type(exc).__name__)
+            logger.warning(
+                "alert webhook delivery failed: %s: %s", type(exc).__name__, exc
+            )
 
     def _read_recent(
         self, *, max_bytes: int = 4 * 1024 * 1024, max_entries: int = 5000

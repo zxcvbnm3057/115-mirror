@@ -334,7 +334,9 @@ class UploadManager:
         if init.status != 1:
             error = UploadVerificationError(
                 f"115 upload/init returned unexpected status {init.status} "
-                f"(code {init.code})"
+                f"(code {init.code}) for file_name={request.file_name!r}, "
+                f"size={request.size}, target={init.target!r}, "
+                f"pick_code={init.pick_code or '-'}, file_id={init.file_id or '-'}"
             )
             ledger.failed(request, error, uncertain=False)
             raise error
@@ -434,12 +436,15 @@ class UploadManager:
                 return init
             if not init.sign_key or not init.sign_check:
                 raise UploadVerificationError(
-                    "115 requested signature authentication without sign_key/sign_check"
+                    "115 requested signature authentication without "
+                    f"sign_key/sign_check for file_name={request.file_name!r}, "
+                    f"size={request.size}, pick_code={init.pick_code or '-'}"
                 )
             sign_key = init.sign_key
             sign_val = self._sha1_range(request, init.sign_check)
         raise UploadVerificationError(
-            "115 repeatedly requested signature authentication; refusing to loop"
+            "115 repeatedly requested signature authentication; refusing to loop "
+            f"for file_name={request.file_name!r}, size={request.size}"
         )
 
     def _sha1_range(self, request: UploadRequest, sign_check: str) -> str:
@@ -448,11 +453,13 @@ class UploadManager:
             start, end = int(start_text), int(end_text)
         except (ValueError, AttributeError) as exc:
             raise UploadVerificationError(
-                f"115 sign_check is malformed: {sign_check!r}"
+                f"115 sign_check is malformed: {sign_check!r} "
+                f"for file_name={request.file_name!r}, size={request.size}"
             ) from exc
         if start < 0 or end < start:
             raise UploadVerificationError(
-                f"115 sign_check range is invalid: {sign_check!r}"
+                f"115 sign_check range is invalid: {sign_check!r} "
+                f"for file_name={request.file_name!r}, size={request.size}"
             )
         length = end - start + 1
         digest = hashlib.sha1(usedforsecurity=False)
@@ -462,7 +469,9 @@ class UploadManager:
             read += len(chunk)
         if read != length:
             raise UploadVerificationError(
-                "115 sign_check range exceeds the object size"
+                "115 sign_check range exceeds the object size: "
+                f"range={sign_check!r}, file_name={request.file_name!r}, "
+                f"size={request.size}"
             )
         return digest.hexdigest().upper()
 
@@ -476,7 +485,10 @@ class UploadManager:
     ) -> UploadResult:
         if not init.bucket or not init.object_key:
             error = UpstreamError(
-                "115 upload scheduling response is missing bucket/object"
+                "115 upload scheduling response is missing bucket/object: "
+                f"file_name={request.file_name!r}, size={request.size}, "
+                f"pick_code={init.pick_code or '-'}, "
+                f"bucket={init.bucket or '-'}, object={init.object_key or '-'}"
             )
             ledger.failed(request, error, uncertain=False)
             raise error
@@ -487,7 +499,10 @@ class UploadManager:
             token_hint = self._fresh_token()
             if not token_hint.endpoint:
                 error = UpstreamError(
-                    "115 upload scheduling response is missing endpoint"
+                    "115 upload scheduling response is missing endpoint: "
+                    f"file_name={request.file_name!r}, size={request.size}, "
+                    f"pick_code={init.pick_code or '-'}, "
+                    f"bucket={init.bucket or '-'}, object={init.object_key or '-'}"
                 )
                 ledger.failed(request, error, uncertain=False)
                 raise error
@@ -564,7 +579,9 @@ class UploadManager:
             except BaseException:
                 raise UploadCallbackFailedError(
                     "115 OSS callback failed after PutObject; object is stored "
-                    "but 115 did not register the file"
+                    "but 115 did not register the file: "
+                    f"file_name={request.file_name!r}, size={request.size}, "
+                    f"object={init.object_key!r}, pick_code={init.pick_code or '-'}"
                 ) from exc
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             # The PutObject may have completed even though the response was
@@ -576,7 +593,10 @@ class UploadManager:
                 raise
             except BaseException:
                 raise RemoteWriteUncertainError(
-                    "PutObject outcome is unknown; 115 did not show the file yet"
+                    "PutObject outcome is unknown; 115 did not show the file yet: "
+                    f"file_name={request.file_name!r}, size={request.size}, "
+                    f"object={init.object_key!r}, pick_code={init.pick_code or '-'}; "
+                    f"last error: {type(exc).__name__}"
                 ) from exc
         progress.add(request.size)
         notify()
@@ -695,7 +715,9 @@ class UploadManager:
             except BaseException:
                 raise UploadCallbackFailedError(
                     "115 OSS callback failed after Multipart Complete; object is "
-                    "stored but 115 did not register the file"
+                    "stored but 115 did not register the file: "
+                    f"file_name={request.file_name!r}, size={request.size}, "
+                    f"object={init.object_key!r}, upload_id={upload_id!r}"
                 ) from exc
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             try:
@@ -705,7 +727,10 @@ class UploadManager:
                 raise
             except BaseException:
                 raise RemoteWriteUncertainError(
-                    "Multipart Complete outcome is unknown; refusing to retry blindly"
+                    "Multipart Complete outcome is unknown; refusing to retry blindly: "
+                    f"file_name={request.file_name!r}, size={request.size}, "
+                    f"object={init.object_key!r}, upload_id={upload_id!r}; "
+                    f"last error: {type(exc).__name__}"
                 ) from exc
         # Verification is performed by the caller after progress update.
         notify()
@@ -788,6 +813,66 @@ class UploadManager:
         raise last
 
     # -------------------------------------------------------------- verify
+    @staticmethod
+    def _verification_details(
+        request: UploadRequest,
+        *,
+        file_id: str = "",
+        pick_code: str = "",
+        attempts: int | None = None,
+        entry: DriveEntry | None = None,
+        last_error: BaseException | None = None,
+    ) -> dict[str, Any]:
+        details: dict[str, Any] = {
+            "parent_id": request.parent_id,
+            "file_name": request.file_name,
+            "expected_size": request.size,
+            "expected_sha1": request.sha1_upper,
+            "pick_code": pick_code,
+            "file_id": file_id,
+        }
+        if attempts is not None:
+            details["attempts"] = attempts
+        if entry is not None:
+            details.update(
+                {
+                    "actual_file_id": entry.file_id,
+                    "actual_parent_id": entry.parent_id,
+                    "actual_name": entry.name,
+                    "actual_size": entry.size,
+                    "actual_sha1": entry.sha1,
+                    "actual_is_folder": entry.is_folder,
+                }
+            )
+        if last_error is not None:
+            details["last_error"] = (
+                f"{type(last_error).__name__}: {str(last_error)[:500]}"
+            )
+        return details
+
+    def _verification_failure(
+        self,
+        request: UploadRequest,
+        message: str,
+        *,
+        file_id: str = "",
+        pick_code: str = "",
+        attempts: int | None = None,
+        entry: DriveEntry | None = None,
+        last_error: BaseException | None = None,
+    ) -> UploadVerificationError:
+        return UploadVerificationError(
+            message,
+            details=self._verification_details(
+                request,
+                file_id=file_id,
+                pick_code=pick_code,
+                attempts=attempts,
+                entry=entry,
+                last_error=last_error,
+            ),
+        )
+
     def _verify(
         self,
         request: UploadRequest,
@@ -815,25 +900,53 @@ class UploadManager:
                 raise
             if entry is not None:
                 if entry.is_folder:
-                    raise UploadVerificationError(
-                        "115 file info returned a folder for an uploaded file"
+                    raise self._verification_failure(
+                        request,
+                        "115 file info returned a folder for an uploaded file "
+                        f"(file_id={entry.file_id}, name={entry.name!r})",
+                        file_id=entry.file_id,
+                        pick_code=pick_code,
+                        entry=entry,
                     )
                 if entry.name != request.file_name:
-                    raise UploadVerificationError(
-                        f"uploaded file name mismatch: {entry.name!r} != "
-                        f"{request.file_name!r}"
+                    raise self._verification_failure(
+                        request,
+                        "uploaded file name mismatch: "
+                        f"expected {request.file_name!r}, found {entry.name!r} "
+                        f"(file_id={entry.file_id})",
+                        file_id=entry.file_id,
+                        pick_code=pick_code,
+                        entry=entry,
                     )
                 if entry.size != request.size:
-                    raise UploadVerificationError(
-                        f"uploaded size mismatch: {entry.size} != {request.size}"
+                    raise self._verification_failure(
+                        request,
+                        "uploaded size mismatch: "
+                        f"expected {request.size}, found {entry.size} "
+                        f"(file_id={entry.file_id})",
+                        file_id=entry.file_id,
+                        pick_code=pick_code,
+                        entry=entry,
                     )
                 if entry.sha1.upper() != request.sha1_upper:
-                    raise UploadVerificationError(
-                        "uploaded ciphertext SHA1 does not match the expected value"
+                    raise self._verification_failure(
+                        request,
+                        "uploaded ciphertext SHA1 mismatch: "
+                        f"expected {request.sha1_upper}, found {entry.sha1.upper()} "
+                        f"(file_id={entry.file_id})",
+                        file_id=entry.file_id,
+                        pick_code=pick_code,
+                        entry=entry,
                     )
                 if entry.parent_id and entry.parent_id != request.parent_id:
-                    raise UploadVerificationError(
-                        "uploaded file is in an unexpected parent folder"
+                    raise self._verification_failure(
+                        request,
+                        "uploaded file is in an unexpected parent folder: "
+                        f"expected {request.parent_id}, found {entry.parent_id} "
+                        f"(file_id={entry.file_id})",
+                        file_id=entry.file_id,
+                        pick_code=pick_code,
+                        entry=entry,
                     )
                 result = UploadResult(
                     file_id=entry.file_id,
@@ -849,8 +962,25 @@ class UploadManager:
                 max(0.05, self.settings.upload_visibility_delay_seconds)
                 * (attempt + 1)
             )
-        raise UploadVerificationError(
-            "uploaded object could not be verified in the 115 drive"
+        last = (
+            f"{type(last_error).__name__}: {str(last_error)[:300]}"
+            if last_error is not None
+            else "no matching parent/name/size/SHA1 entry"
+        )
+        message = (
+            f"uploaded object could not be verified in the 115 drive after "
+            f"{attempts} attempt(s): parent={request.parent_id}, "
+            f"name={request.file_name!r}, size={request.size}, "
+            f"sha1={request.sha1_upper}, pick_code={pick_code or '-'}, "
+            f"file_id={file_id or '-'}; last check: {last}"
+        )
+        raise self._verification_failure(
+            request,
+            message,
+            file_id=file_id,
+            pick_code=pick_code,
+            attempts=attempts,
+            last_error=last_error,
         ) from last_error
 
     def _lookup(self, request: UploadRequest, *, file_id: str) -> DriveEntry | None:

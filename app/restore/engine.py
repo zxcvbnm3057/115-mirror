@@ -248,7 +248,10 @@ class RestoreExecutor:
         """Bounded-memory plaintext for browser download (no temp file)."""
         entry = self.index.view_get(snapshot_id, relative_path)
         if entry is None or entry.version.entry_type != "FILE":
-            raise NotFoundError("file is not present in this snapshot")
+            raise NotFoundError(
+                "file is not present in this snapshot: "
+                f"snapshot={snapshot_id!r}, path={relative_path!r}"
+            )
         if entry.version.content_id is None:
             return iter(())
         yield from self._iter_plaintext(entry)
@@ -274,7 +277,10 @@ class RestoreExecutor:
             except FileNotFoundError:
                 pass
             else:
-                raise ConflictError("restore target already exists")
+                raise ConflictError(
+                    f"restore target already exists: {entry.path!r} "
+                    f"(name={name!r})"
+                )
 
         # Stage on the destination filesystem in a private directory, so the
         # staged inode cannot be swapped while validating it. Never open or
@@ -304,17 +310,26 @@ class RestoreExecutor:
                         follow_symlinks=False,
                     )
                 except FileExistsError as exc:
-                    raise ConflictError("restore target already exists") from exc
+                    raise ConflictError(
+                        f"restore target already exists: {entry.path!r} "
+                        f"(name={name!r})"
+                    ) from exc
 
     def _restore_file(self, entry: ViewEntry, fd: int) -> None:
         version = entry.version
         if version.content_id is None:
             return
         if self.repository_key is None:
-            raise ValidationError("repository key is required to decrypt files")
+            raise ValidationError(
+                "repository key is required to decrypt files: "
+                f"path={entry.path!r}, content_id={version.content_id!r}"
+            )
         content = self.index.get_content(version.content_id)
         if content is None:
-            raise IntegrityError(f"content metadata missing: {version.content_id}")
+            raise IntegrityError(
+                f"content metadata missing: {version.content_id} "
+                f"for path={entry.path!r}"
+            )
         sha1 = hashlib.sha1(usedforsecurity=False)
         digest = blake3.blake3()
         written = 0
@@ -350,12 +365,18 @@ class RestoreExecutor:
         version = entry.version
         content = self.index.get_content(version.content_id)
         if content is None:
-            raise IntegrityError(f"content metadata missing: {version.content_id}")
+            raise IntegrityError(
+                f"content metadata missing: {version.content_id} "
+                f"for path={entry.path!r}"
+            )
         segments = self.index.segments_for_content(version.content_id)
         if not segments:
             raise IntegrityError("content has no ciphertext segments")
         if self.repository_key is None:
-            raise ValidationError("repository key is required to decrypt files")
+            raise ValidationError(
+                "repository key is required to decrypt files: "
+                f"path={entry.path!r}, content_id={version.content_id!r}"
+            )
         for chunk in iter_decrypt_stream(
             self._iter_cipher(segments),
             self.repository_key,
@@ -414,7 +435,11 @@ class RestoreExecutor:
             fd, acl_type=version.acl_type, blob=version.acl_blob,
             is_dir=is_dir, root_mode=self.root_mode,
         ):
-            raise ValidationError("ACL verification failed")
+            raise ValidationError(
+                "ACL verification failed: "
+                f"entry_version_id={version.entry_version_id!r}, "
+                f"acl_type={version.acl_type!r}"
+            )
         actual = stat.S_IMODE(os.fstat(fd).st_mode)
         if actual != mode:
             raise ValidationError(
@@ -520,12 +545,19 @@ class RestoreContentReader:
         executor = self._factory(index)
         entry = index.view_get(snapshot_id, relative_path)
         if entry is None or entry.version.entry_type != "FILE":
-            raise NotFoundError("file is not present in this snapshot")
+            raise NotFoundError(
+                "file is not present in this snapshot: "
+                f"snapshot={snapshot_id!r}, path={relative_path!r}"
+            )
         if entry.version.content_id is None:
             return
         content = index.get_content(entry.version.content_id)
         if content is None:
-            raise IntegrityError("file content metadata is missing")
+            raise IntegrityError(
+                "file content metadata is missing: "
+                f"content_id={entry.version.content_id!r}, "
+                f"path={relative_path!r}"
+            )
         sha1 = hashlib.sha1(usedforsecurity=False)
         digest = blake3.blake3()
         total = 0
@@ -540,12 +572,21 @@ class RestoreContentReader:
             total += len(chunk)
             pending = chunk
         if total != content.plaintext_size:
-            raise IntegrityError("browser download length mismatch")
+            raise IntegrityError(
+                "browser download length mismatch: "
+                f"snapshot={snapshot_id!r}, path={relative_path!r}, "
+                f"expected={content.plaintext_size}, actual={total}"
+            )
         if (
             sha1.hexdigest().upper() != content.plaintext_sha1.upper()
             or digest.hexdigest() != content.plaintext_blake3
         ):
-            raise IntegrityError("browser download digest mismatch")
+            raise IntegrityError(
+                "browser download digest mismatch: "
+                f"snapshot={snapshot_id!r}, path={relative_path!r}, "
+                f"expected_sha1={content.plaintext_sha1}, "
+                f"expected_blake3={content.plaintext_blake3}"
+            )
         if pending is not None:
             yield pending
 

@@ -29,7 +29,10 @@ class ExecutableBackupEngine:
 
     def request_backup(self, record) -> str:
         if self.context.runtime.dataset_key(record.dataset) is None:
-            raise BlockedError("a dataset key is required before starting a backup")
+            raise BlockedError(
+                "a dataset key is required before starting a backup: "
+                f"dataset={record.dataset!r}, repo_id={record.repo_id!r}"
+            )
         self._check_source_binding(self.context.effective_settings().zfs, record.dataset)
         event = threading.Event()
         pause = threading.Event()
@@ -41,7 +44,9 @@ class ExecutableBackupEngine:
 
         with self._lock:
             if record.repo_id in self._cancel:
-                raise BlockedError("a backup is already queued or running")
+                raise BlockedError(
+                    f"a backup is already queued or running: repo_id={record.repo_id!r}"
+                )
             self._cancel[record.repo_id] = event
             self._pause[record.repo_id] = pause
             try:
@@ -62,27 +67,36 @@ class ExecutableBackupEngine:
         with self._lock:
             event = self._pause.get(repo_id)
         if event is None:
-            raise BlockedError("no backup is running for this repository")
+            raise BlockedError(
+                f"no backup is running for this repository: repo_id={repo_id!r}"
+            )
         event.set()
 
     def resume(self, repo_id: str) -> None:
         with self._lock:
             event = self._pause.get(repo_id)
         if event is None:
-            raise BlockedError("no backup is running for this repository")
+            raise BlockedError(
+                f"no backup is running for this repository: repo_id={repo_id!r}"
+            )
         event.clear()
 
     def cancel(self, repo_id: str) -> None:
         with self._lock:
             event = self._cancel.get(repo_id)
         if event is None:
-            raise BlockedError("no backup is running for this repository")
+            raise BlockedError(
+                f"no backup is running for this repository: repo_id={repo_id!r}"
+            )
         event.set()
 
     @staticmethod
     def _check_source_binding(settings, dataset: str) -> None:
         if settings.mount_root is not None and settings.dataset != dataset:
-            raise BlockedError("the explicit ZFS mount root belongs to the configured dataset only")
+            raise BlockedError(
+                "the explicit ZFS mount root belongs to the configured dataset only: "
+                f"dataset={dataset!r}, mount_root_dataset={settings.dataset!r}"
+            )
 
     def _run(
         self, repo_id: str, job_id: str,
@@ -92,7 +106,10 @@ class ExecutableBackupEngine:
         record = ctx.registry.get(repo_id)
         repo_key = ctx.runtime.dataset_key(record.dataset)
         if repo_key is None:
-            raise BlockedError("a dataset key is required before starting a backup")
+            raise BlockedError(
+                "a dataset key is required before starting a backup: "
+                f"dataset={record.dataset!r}, repo_id={record.repo_id!r}"
+            )
         effective = ctx.effective_settings()
         self._check_source_binding(effective.zfs, record.dataset)
         handle = ctx.open_repo(repo_id)

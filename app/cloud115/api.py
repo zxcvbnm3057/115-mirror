@@ -381,7 +381,11 @@ class Open115Client:
                     details={"path": path},
                 ) from json_error
             if not isinstance(payload, dict):
-                raise UpstreamError("115 API returned an unexpected payload")
+                raise UpstreamError(
+                    "115 API returned an unexpected payload: "
+                    f"path={path!r}, method={method}, "
+                    f"payload_type={type(payload).__name__}"
+                )
 
             code = _code(payload)
             state_ok = _state_ok(payload)
@@ -457,7 +461,11 @@ class Open115Client:
     def _entry_from_list_item(item: Mapping[str, Any]) -> DriveEntry:
         file_id = as_text(item.get("fid") or item.get("file_id"))
         if not file_id:
-            raise UpstreamError("115 file list item has no file id")
+            raise UpstreamError(
+                "115 file list item has no file id: "
+                f"name={as_text(item.get('fn') or item.get('file_name'))!r}, "
+                f"parent_id={as_text(item.get('pid') or item.get('parent_id'))!r}"
+            )
         fc = item.get("fc")
         if fc is not None:
             is_folder = as_text(fc) == "0"
@@ -480,7 +488,11 @@ class Open115Client:
     def _entry_from_info(data: Mapping[str, Any], *, fallback_parent: str = "") -> DriveEntry:
         file_id = as_text(data.get("file_id") or data.get("fid"))
         if not file_id:
-            raise UpstreamError("115 file info has no file id")
+            raise UpstreamError(
+                "115 file info has no file id: "
+                f"name={as_text(data.get('file_name'))!r}, "
+                f"parent_id={fallback_parent!r}"
+            )
         category = as_text(data.get("file_category"))
         is_folder = category == "0"
         parent = fallback_parent
@@ -526,7 +538,11 @@ class Open115Client:
         payload = self._call("GET", "/open/ufile/files", params=params, idempotent=True)
         items = payload.get("data")
         if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-            raise UpstreamError("115 folder listing is malformed")
+            raise UpstreamError(
+                "115 folder listing is malformed: "
+                f"parent_id={parent_id!r}, offset={offset}, limit={limit}, "
+                f"data_type={type(items).__name__}"
+            )
         entries = tuple(
             self._entry_from_list_item(item) for item in items
         )
@@ -534,7 +550,10 @@ class Open115Client:
         if total_value is not None and (
             not str(total_value).isascii() or not str(total_value).isdigit()
         ):
-            raise UpstreamError("115 folder listing count is malformed")
+            raise UpstreamError(
+                "115 folder listing count is malformed: "
+                f"parent_id={parent_id!r}, offset={offset}, count={total_value!r}"
+            )
         total = int(total_value) if total_value is not None else None
         return FilePage(entries=entries, total=total, offset=max(0, int(offset)), limit=limit)
 
@@ -553,10 +572,19 @@ class Open115Client:
                     or end > page.total
                     or (not page.entries and end < page.total)
                 ):
-                    raise UpstreamError("115 folder listing changed or is incomplete")
+                    raise UpstreamError(
+                        "115 folder listing changed or is incomplete: "
+                        f"parent_id={parent_id!r}, offset={offset}, "
+                        f"page_total={page.total}, expected_total={expected_total}, "
+                        f"page_end={end}"
+                    )
                 expected_total = page.total
             elif expected_total is not None:
-                raise UpstreamError("115 folder listing omitted its count during pagination")
+                raise UpstreamError(
+                    "115 folder listing omitted its count during pagination: "
+                    f"parent_id={parent_id!r}, offset={offset}, "
+                    f"expected_total={expected_total}"
+                )
             for entry in page.entries:
                 if entry.file_id in seen:
                     raise UpstreamError(
@@ -604,7 +632,10 @@ class Open115Client:
         data = _data(payload)
         file_id = as_text(data.get("file_id"))
         if not file_id:
-            raise UpstreamError("115 folder/add returned no folder id")
+            raise UpstreamError(
+                "115 folder/add returned no folder id: "
+                f"parent_id={parent_id!r}, name={name!r}"
+            )
         return DriveEntry(
             file_id=file_id,
             parent_id=parent,
@@ -643,7 +674,11 @@ class Open115Client:
         except RemoteNotFoundError:
             info = created
         if not info.is_folder or info.name != name:
-            raise UpstreamError("created 115 folder identity does not match the request")
+            raise UpstreamError(
+                "created 115 folder identity does not match the request: "
+                f"expected parent={parent_id!r}, name={name!r}; "
+                f"got parent={info.parent_id!r}, name={info.name!r}"
+            )
         return info
 
     def _reconcile_folder_create(
@@ -837,7 +872,21 @@ class Open115Client:
             secret = as_text(data.get("AccessKeySecret"))
             security = as_text(data.get("SecurityToken"))
             if not endpoint or not access_key or not secret or not security:
-                raise UpstreamError("115 upload token response is incomplete")
+                missing = [
+                    key
+                    for key in (
+                        "AccessKeyId",
+                        "AccessKeySecret",
+                        "SecurityToken",
+                        "Expiration",
+                        "Endpoint",
+                    )
+                    if not as_text(data.get(key))
+                ]
+                raise UpstreamError(
+                    "115 upload token response is incomplete: "
+                    f"missing={missing}, endpoint={endpoint!r}"
+                )
             expiration = _parse_expiration(data.get("Expiration"))
             rate = 0
             transfer = data.get("transfer_config")
@@ -943,7 +992,11 @@ class Open115Client:
         data = _data(payload)
         endpoint = as_text(data.get("endpoint")).rstrip("/")
         if not endpoint:
-            raise UpstreamError("115 upload/resume response has no endpoint")
+            raise UpstreamError(
+                "115 upload/resume response has no endpoint: "
+                f"pick_code={pick_code!r}, target={data.get('target')!r}, "
+                f"bucket={data.get('bucket')!r}, object={data.get('object')!r}"
+            )
         return UploadResume(
             target=as_text(data.get("target")) or upload_target(target_folder_id),
             pick_code=as_text(data.get("pick_code")) or pick_code,

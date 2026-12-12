@@ -7,6 +7,7 @@ writes whose result is unknown (see requirement 6.3 and 12.1).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 
@@ -23,6 +24,23 @@ class AppError(Exception):
 
     def to_dict(self) -> dict[str, Any]:
         return {"code": self.code, "message": self.message, "details": self.details}
+
+
+def describe_error(error: BaseException, *, max_details: int = 1200) -> str:
+    """Return a user/log friendly message including structured error details."""
+    if isinstance(error, AppError):
+        message = error.message
+        if error.details:
+            try:
+                rendered = json.dumps(
+                    error.details, ensure_ascii=False, sort_keys=True, default=str
+                )
+            except (TypeError, ValueError):
+                rendered = str(error.details)
+            if rendered and rendered != "{}":
+                message = f"{message} | details: {rendered[:max_details]}"
+        return message
+    return f"{type(error).__name__}: {error}"
 
 
 class ConfigError(AppError):

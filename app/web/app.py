@@ -21,7 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import __version__
 from app.config import Settings, load_settings
-from app.errors import AppError
+from app.errors import AppError, describe_error
 from app.web.audit import AuditLog
 from app.web.auth import AuthStore
 from app.web.registry import RepositoryRegistry
@@ -259,7 +259,7 @@ def create_app(
     async def _app_error(request: Request, exc: AppError):
         if request.url.path.startswith("/api/"):
             return JSONResponse(exc.to_dict(), status_code=exc.http_status)
-        message = exc.message.replace("\n", " ")
+        message = describe_error(exc).replace("\n", " ")
         referer = request.headers.get("referer", "")
         target = "/"
         if referer:

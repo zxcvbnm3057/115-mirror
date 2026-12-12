@@ -19,7 +19,6 @@ from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
-    Response,
     StreamingResponse,
 )
 
@@ -30,6 +29,7 @@ from app.errors import (
     AppError,
     NotFoundError,
     ValidationError,
+    describe_error,
 )
 from app.web.auth import MIN_PASSWORD_LENGTH
 from app.web.routes_helpers import (
@@ -118,7 +118,7 @@ def setup_submit(
     try:
         auth.create_admin(username, password)
     except AppError as exc:
-        return render(request, "setup.html", error=exc.message)
+        return render(request, "setup.html", error=describe_error(exc))
     session = auth.create_session(
         username, client_ip=client_ip(request), user_agent=request.headers.get("user-agent", "")
     )
@@ -476,7 +476,7 @@ def task_new_page(request: Request):
 def zfs_subdirs(request: Request, dataset: str = "", path: str = ""):
     dataset = dataset.strip()
     if not dataset:
-        raise ValidationError("dataset is required")
+        raise ValidationError("dataset is required to browse subdirectories")
     normalized = (path or "").strip().strip("/")
     try:
         adapter = _zfs(request, dataset=dataset)
@@ -594,7 +594,9 @@ def task_new_submit(
         if remote_root_id:
             remote = ctx.storage().get_info(remote_root_id)
             if not remote.is_folder:
-                raise ValidationError("remote root id must be a 115 folder")
+                raise ValidationError(
+                    f"remote root id must be a 115 folder: {remote_root_id!r}"
+                )
         else:
             safe_name = "".join(
                 ch for ch in (name or dataset.split("/")[-1] or "nasbackup")
@@ -678,7 +680,7 @@ def task_new_submit(
             "task_new.html",
             zfs_problem="",
             defaults=ctx.effective_settings(),
-            error=exc.message,
+            error=describe_error(exc),
             form=form,
             **_task_new_context(ctx, request, form=form),
         )
@@ -900,11 +902,15 @@ def task_delete(
 ):
     check_csrf(request, csrf_token)
     if confirm != "yes":
-        raise ValidationError("deleting a task requires explicit confirmation")
+        raise ValidationError(
+            f"deleting a task requires explicit confirmation: repo_id={repo_id!r}"
+        )
     ctx = context(request)
     record = ctx.registry.get(repo_id)
     if record.status != "RETIRED":
-        raise ValidationError("retire the task before deleting it")
+        raise ValidationError(
+            f"retire the task before deleting it: repo_id={repo_id!r}"
+        )
     storage = ctx.storage()
     try:
         root = storage.get_info(record.remote_root_id)
@@ -912,7 +918,10 @@ def task_delete(
         root = None
     if root is not None:
         if not root.parent_id:
-            raise ValidationError("cannot resolve the remote root parent; refusing deletion")
+            raise ValidationError(
+                "cannot resolve the remote root parent; refusing deletion: "
+                f"repo_id={repo_id!r}, remote_root_id={record.remote_root_id!r}"
+            )
         # Delete the dedicated remote folder first.  If this fails, keep local data
         # so the operator can retry instead of leaving an unreferenced remote tree.
         storage.delete_files(root.parent_id, [record.remote_root_id])
@@ -1292,7 +1301,10 @@ def restore_page(
             selected_snapshot = snapshot or snapshots[-1].snapshot_id
             ids = {item.snapshot_id for item in snapshots}
             if selected_snapshot not in ids:
-                raise NotFoundError("snapshot not found")
+                raise NotFoundError(
+                    f"snapshot not found: repo={repo!r}, "
+                    f"snapshot_id={selected_snapshot!r}"
+                )
             if q.strip():
                 entries = handle.index.search_view(
                     selected_snapshot, q.strip().encode("utf-8", "surrogateescape")
@@ -1391,16 +1403,23 @@ def restore_download(
     relative = normalize_ui_path(path)
     view = handle.index.view_get(snapshot, relative)
     if view is None:
-        raise NotFoundError("file is not present in this snapshot")
+        raise NotFoundError(
+            f"file is not present in this snapshot: repo={repo!r}, "
+            f"snapshot_id={snapshot!r}, path={path!r}"
+        )
     if view.version.entry_type != "FILE":
-        raise ValidationError("only regular files can be downloaded")
+        raise ValidationError(
+            f"only regular files can be downloaded: repo={repo!r}, path={path!r}"
+        )
     content = (
         handle.index.get_content(view.version.content_id)
         if view.version.content_id
         else None
     )
     if view.version.content_id and content is None:
-        raise NotFoundError("file content metadata is missing")
+        raise NotFoundError(
+            f"file content metadata is missing: repo={repo!r}, path={path!r}"
+        )
     pin_id = f"web-{secrets.token_hex(8)}"
     pinned = False
     try:

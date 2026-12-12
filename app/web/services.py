@@ -32,6 +32,7 @@ from app.errors import (
     NotFoundError,
     RateLimitedError,
     ValidationError,
+    describe_error,
 )
 from app.restore.engine import RestoreContentReader, RestoreExecutor, restore_target_parts
 from app.snapshot.catalog import CatalogCodec
@@ -385,7 +386,9 @@ class AppContext:
 
             cloud = effective.cloud115
             if not (cloud.app_id and cloud.app_secret) and not cloud.token_file.exists():
-                raise ConfigError("115 credentials are not configured")
+                raise ConfigError(
+                    "115 credentials are not configured: set app_id/app_secret or import a token file"
+                )
             tokens = TokenManager(cloud)
             client = Open115Client(cloud, tokens=tokens)
             uploader = UploadManager(client, settings=cloud)
@@ -410,7 +413,10 @@ class AppContext:
     def _dataset_key(self, record: RepositoryRecord) -> bytes:
         key = self.runtime.dataset_key(record.dataset)
         if key is None:
-            raise BlockedError("no key is configured for this dataset")
+            raise BlockedError(
+                "no key is configured for this dataset: "
+                f"dataset={record.dataset!r}, repo_id={record.repo_id!r}"
+            )
         return key
 
     # -------------------------------------------------------------- repos/jobs
@@ -521,10 +527,11 @@ class AppContext:
                 if exc.code in {"RATE_LIMITED", "WAIT_AUTH", "BLOCKED", "GC_BLOCKED"}
                 else "FAILED"
             )
+            message = describe_error(exc)
             self.progress.finish(
-                job_id, status=status, error=exc.message, message=exc.code
+                job_id, status=status, error=message, message=exc.code
             )
-            logger.warning("web job %s %s: %s %s", kind, status, exc, diagnostics)
+            logger.warning("web job %s %s: %s %s", kind, status, message, diagnostics)
             if status == "CANCELLED":
                 event = "BACKUP_CANCELLED" if kind == "backup" else "JOB_CANCELLED"
                 severity = "INFO"
@@ -535,28 +542,25 @@ class AppContext:
                 event,
                 severity=severity,
                 repo_id=repo_id,
-                message=f"{kind}: {exc.message}",
+                message=f"{kind}: {message}",
             )
             if kind == "backup":
                 self.registry.record_backup_result(
-                    repo_id, status=status, error=exc.message
+                    repo_id, status=status, error=message
                 )
         except Exception as exc:  # noqa: BLE001
-            self.progress.finish(
-                job_id,
-                status="FAILED",
-                error=f"{type(exc).__name__}: {exc}"[:2000],
-            )
+            message = describe_error(exc)
+            self.progress.finish(job_id, status="FAILED", error=message[:2000])
             logger.exception("web job %s crashed", kind)
             self.alerts.emit(
                 "BACKUP_FAILED" if kind == "backup" else "JOB_CRASHED",
                 severity="ERROR",
                 repo_id=repo_id,
-                message=f"{kind}: {type(exc).__name__}",
+                message=f"{kind}: {message}",
             )
             if kind == "backup":
                 self.registry.record_backup_result(
-                    repo_id, status="FAILED", error=f"{type(exc).__name__}: {exc}"
+                    repo_id, status="FAILED", error=message
                 )
         finally:
             with self._active_lock:
@@ -573,7 +577,10 @@ class AppContext:
     ) -> str:
         with self._active_lock:
             if repo_id in self._active:
-                raise ConflictError("the repository already has a running job")
+                raise ConflictError(
+                    "the repository already has a running job: "
+                    f"repo_id={repo_id!r}, active_kind={self._active.get(repo_id)!r}"
+                )
             job_id = self.progress.start(repo_id=repo_id, kind=kind, message=message)
             self._active[repo_id] = job_id
         try:
@@ -687,7 +694,10 @@ class AppContext:
 
         with self._active_lock:
             if repo_id in self._active:
-                raise ConflictError("the repository already has a running job")
+                raise ConflictError(
+                    "the repository already has a running job: "
+                    f"repo_id={repo_id!r}, active_kind={self._active.get(repo_id)!r}"
+                )
             self._restore_controls[repo_id] = (cancel_event, pause_event)
             try:
                 job_id = self.submit(repo_id, "restore", operation)
@@ -710,7 +720,9 @@ class AppContext:
         with self._active_lock:
             control = self._restore_controls.get(repo_id)
         if control is None:
-            raise BlockedError("no restore is running for this repository")
+            raise BlockedError(
+                f"no restore is running for this repository: repo_id={repo_id!r}"
+            )
         cancel_event, pause_event = control
         if action == "pause":
             pause_event.set()
@@ -720,7 +732,9 @@ class AppContext:
             cancel_event.set()
             pause_event.clear()
         else:
-            raise ValidationError("unknown restore action")
+            raise ValidationError(
+                f"unknown restore action: {action!r} for repo_id={repo_id!r}"
+            )
 
     def reconcile_all(self) -> str:
         """Manually reconcile every repository after downtime."""
@@ -858,7 +872,9 @@ class AppContext:
                 report = service.collect_garbage()
                 total_deleted += report.deleted
                 if report.blocked:
-                    raise BlockedError("GC is blocked; inspect conflicts")
+                    raise BlockedError(
+                        f"GC is blocked; inspect conflicts: repo_id={repo_id!r}"
+                    )
                 if report.waiting == 0 and report.deleted == 0:
                     break
             self.invalidate_repo(repo_id)
@@ -881,7 +897,9 @@ class AppContext:
                     report = service.collect_garbage()
                     deleted += report.deleted
                     if report.blocked:
-                        raise BlockedError("GC blocked after history purge")
+                        raise BlockedError(
+                            f"GC blocked after history purge: repo_id={repo_id!r}"
+                        )
                     if report.waiting == 0 and report.deleted == 0:
                         break
             self.invalidate_repo(repo_id)

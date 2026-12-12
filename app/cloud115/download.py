@@ -147,16 +147,22 @@ class DownloadManager:
         if not code or size is None or not sha1:
             info = self.client.folder_info(file_id)
             if info.is_folder:
-                raise ValidationError("file_id points to a folder, not a file")
+                raise ValidationError(
+                    f"file_id points to a folder, not a file: {file_id!r}"
+                )
             code = code or info.pick_code
             if size is None:
                 size = info.size
             sha1 = sha1 or info.sha1.upper()
             name = info.name
         if not code:
-            raise RemoteNotFoundError("115 file has no pick_code; cannot download")
+            raise RemoteNotFoundError(
+                f"115 file has no pick_code; cannot download: file_id={file_id!r}"
+            )
         if size is None:
-            raise UpstreamError("115 file size is unknown; cannot download")
+            raise UpstreamError(
+                f"115 file size is unknown; cannot download: file_id={file_id!r}"
+            )
         return code, int(size), sha1, name
 
     def _fetch_url(
@@ -177,9 +183,15 @@ class DownloadManager:
                 f"115 downurl size mismatch: {info.file_size} != {expected_size}"
             )
         if expected_sha1 and info.sha1 and info.sha1.upper() != expected_sha1:
-            raise IntegrityError("115 downurl SHA1 does not match the expected value")
+            raise IntegrityError(
+                "115 downurl SHA1 does not match the expected value: "
+                f"file_id={file_id!r}, expected={expected_sha1}, "
+                f"actual={info.sha1.upper()}"
+            )
         if not info.url:
-            raise UpstreamError("115 downurl returned an empty URL")
+            raise UpstreamError(
+                f"115 downurl returned an empty URL: file_id={file_id!r}"
+            )
         return info
 
     # -------------------------------------------------------------- download
@@ -264,14 +276,16 @@ class DownloadManager:
             actual_size = part_path.stat().st_size
             if actual_size != size:
                 raise IntegrityError(
-                    f"downloaded size mismatch: {actual_size} != {size}"
+                    "downloaded size mismatch: "
+                    f"file_id={file_id!r}, expected={size}, actual={actual_size}"
                 )
             actual_sha1 = _sha1_file(part_path)
             if sha1 and actual_sha1 != sha1.upper():
                 _unlink_quietly(part_path)
                 _unlink_quietly(state_path)
                 raise IntegrityError(
-                    "downloaded ciphertext SHA1 does not match the expected value"
+                    "downloaded ciphertext SHA1 does not match the expected value: "
+                    f"file_id={file_id!r}, expected={sha1}, actual={actual_sha1}"
                 )
             os.replace(part_path, target_path)
             fsync_directory(target_path.parent)
@@ -510,13 +524,23 @@ class DownloadManager:
         ):
             total += len(chunk)
             if total > max_bytes:
-                raise ValidationError("object exceeds in-memory download limit")
+                raise ValidationError(
+                    "object exceeds in-memory download limit: "
+                    f"size>{max_bytes}, file_id={file_id!r}"
+                )
             chunks.append(chunk)
         data = b"".join(chunks)
         if len(data) != size:
-            raise IntegrityError("downloaded object length mismatch")
-        if sha1 and hashlib.sha1(data, usedforsecurity=False).hexdigest().upper() != sha1:
-            raise IntegrityError("downloaded object SHA1 mismatch")
+            raise IntegrityError(
+                "downloaded object length mismatch: "
+                f"file_id={file_id!r}, expected={size}, actual={len(data)}"
+            )
+        actual_sha1 = hashlib.sha1(data, usedforsecurity=False).hexdigest().upper()
+        if sha1 and actual_sha1 != sha1:
+            raise IntegrityError(
+                "downloaded object SHA1 mismatch: "
+                f"file_id={file_id!r}, expected={sha1}, actual={actual_sha1}"
+            )
         return data
 
 

@@ -11,7 +11,7 @@ import pytest
 
 from app.cloud115.api import DriveEntry, Open115Client, UploadInit, UploadToken
 from app.cloud115.download import DownloadState, _content_range_start, _sha1_file
-from app.cloud115.errors import OssPermanentError
+from app.cloud115.errors import OssPermanentError, UploadVerificationError
 from app.cloud115.models import CallbackData
 from app.cloud115.oss import OssClient, OssCredentials
 from app.cloud115.token import TokenManager, TokenSet, TokenStore
@@ -674,3 +674,39 @@ def test_callback_failure_after_last_retry_is_reported(tmp_path, monkeypatch):
             manager.upload(request, ledger=ledger)
     assert oss.calls == 2
     assert ledger.uncertain is True
+
+
+class _EmptyVerifyClient:
+    def iter_folder(self, parent_id):
+        return iter(())
+
+
+def test_verification_failure_includes_expected_identity(tmp_path):
+    settings = settings_for(
+        tmp_path,
+        upload_visibility_attempts=1,
+        upload_visibility_delay_seconds=0.0,
+    )
+    payload = b"verification-payload"
+    sha1 = hashlib.sha1(payload).hexdigest().upper()
+    manager = UploadManager(
+        _EmptyVerifyClient(),
+        settings=settings.cloud115,
+        sleep=lambda seconds: None,
+    )
+    try:
+        request = UploadRequest(
+            "object.bin", "123456", BytesPayloadSource(payload), sha1
+        )
+        with pytest.raises(UploadVerificationError) as raised:
+            manager._verify(request)
+    finally:
+        manager.close()
+    message = str(raised.value)
+    assert "object.bin" in message
+    assert "123456" in message
+    assert sha1 in message
+    assert "after 1 attempt" in message
+    assert raised.value.details["expected_sha1"] == sha1
+    assert raised.value.details["expected_size"] == len(payload)
+    assert raised.value.details["file_name"] == "object.bin"

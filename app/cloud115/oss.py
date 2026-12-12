@@ -384,7 +384,10 @@ class OssClient:
         root = _xml(response.content)
         upload_id = _child_text(root, "UploadId")
         if not upload_id:
-            raise OssError("OSS initiate multipart returned no UploadId")
+            raise OssError(
+                "OSS initiate multipart returned no UploadId: "
+                f"bucket={self.credentials.bucket!r}, object={object_key!r}"
+            )
         return upload_id
 
     def upload_part(
@@ -408,7 +411,11 @@ class OssClient:
         )
         etag = _etag(response.headers.get("ETag", ""))
         if not etag:
-            raise OssError("OSS UploadPart returned no ETag")
+            raise OssError(
+                "OSS UploadPart returned no ETag: "
+                f"object={object_key!r}, upload_id={upload_id!r}, "
+                f"part_number={part_number}"
+            )
         return etag
 
     def list_parts(self, object_key: str, upload_id: str) -> dict[int, PartInfo]:
@@ -440,7 +447,11 @@ class OssClient:
             if not truncated or not next_marker or next_marker == marker:
                 return parts
             marker = next_marker
-        raise OssError("OSS ListParts pagination did not terminate")
+        raise OssError(
+            "OSS ListParts pagination did not terminate: "
+            f"object={object_key!r}, upload_id={upload_id!r}, "
+            f"last_marker={marker!r}"
+        )
 
     def complete_multipart(
         self,
@@ -452,7 +463,10 @@ class OssClient:
         traffic_limit_bps: int | None = None,
     ) -> str:
         if not parts:
-            raise ValidationError("complete_multipart requires at least one part")
+            raise ValidationError(
+                "complete_multipart requires at least one part: "
+                f"object={object_key!r}, upload_id={upload_id!r}"
+            )
         root = ET.Element("CompleteMultipartUpload")
         for part in sorted(parts, key=lambda item: item.part_number):
             node = ET.SubElement(root, "Part")

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app import __version__
 from app.config import Settings, ensure_runtime_directories, load_settings
-from app.errors import AppError, IntegrityError, ValidationError
+from app.errors import AppError, IntegrityError, ValidationError, describe_error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         _configure_logging(settings)
         return _dispatch(args, settings)
     except AppError as exc:
-        print(f"error: {exc.message}", file=sys.stderr)
+        print(f"error: {describe_error(exc)}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)

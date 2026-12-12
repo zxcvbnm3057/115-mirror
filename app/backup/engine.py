@@ -61,6 +61,7 @@ from app.errors import (
     OperationCancelled,
     RateLimitedError,
     ValidationError,
+    describe_error,
 )
 from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
@@ -192,7 +193,10 @@ class BackupExecutor:
             )
         )
         if self.logical_block_max <= BLOCK_HEADER_SIZE:
-            raise ValidationError("logical_block_max_bytes is too small")
+            raise ValidationError(
+                "logical_block_max_bytes is too small: "
+                f"value={self.logical_block_max}, header={BLOCK_HEADER_SIZE}"
+            )
         adaptive_min = min(
             self.logical_block_max,
             max(1024 * 1024, self.small_file_max + BLOCK_HEADER_SIZE),
@@ -214,9 +218,13 @@ class BackupExecutor:
             ledger.get_config("pack_jitter_ratio", legacy_jitter)
         )
         if not 0.0 <= self.split_jitter < 1.0:
-            raise ValidationError("split_jitter_ratio must be in [0, 1)")
+            raise ValidationError(
+                f"split_jitter_ratio must be in [0, 1): value={self.split_jitter}"
+            )
         if not 0.0 <= self.pack_jitter < 1.0:
-            raise ValidationError("pack_jitter_ratio must be in [0, 1)")
+            raise ValidationError(
+                f"pack_jitter_ratio must be in [0, 1): value={self.pack_jitter}"
+            )
         self._pending: list[_PendingMember] = []
         self._pending_bytes = 0
         self._pending_target = 0
@@ -345,7 +353,11 @@ class BackupExecutor:
     # -------------------------------------------------------------------- run
     def run(self) -> BackupOutcome:
         if self.repo_key is None or len(self.repo_key) != 32:
-            raise ValidationError("a valid repository key is required before starting a backup")
+            raise ValidationError(
+                "a valid repository key is required before starting a backup: "
+                f"repo_id={getattr(self, 'repo_id', '?')!r}, "
+                f"dataset={getattr(self, 'dataset', '?')!r}"
+            )
         with FileLock(repository_lock_path(self.ledger), timeout=0):
             interrupted = self.ledger.interrupt_running_tasks()
             self._recover_remote_commits()
@@ -442,7 +454,10 @@ class BackupExecutor:
         )
         recovery = service.recover_commits(lock_held=True)
         if recovery.get("problems"):
-            raise BlockedError("remote commit recovery failed; verify the repository before backup")
+            raise BlockedError(
+                "remote commit recovery failed; verify the repository before backup: "
+                + "; ".join(str(item) for item in recovery["problems"][:5])
+            )
         service.preflight_publish()
 
     def _run_locked(self, resume: _ResumeState | None = None) -> BackupOutcome:
@@ -778,7 +793,7 @@ class BackupExecutor:
                 scan=scanner.report(entry_count),
             )
         except BaseException as exc:
-            message = exc.message if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
+            message = describe_error(exc)
             rate_limited = isinstance(exc, RateLimitedError)
             cancelled = isinstance(exc, OperationCancelled) or (
                 getattr(exc, "code", "") == "CANCELLED"
@@ -904,7 +919,10 @@ class BackupExecutor:
         if item.entry_type != "FILE" or item.size == 0:
             return None
         if prepared is None:
-            raise IntegrityError(f"file was not prepared for upload: {item.path!r}")
+            raise IntegrityError(
+                "file was not prepared for upload: "
+                f"path={item.path!r}, size={item.size}, repo_id={self.repo_id!r}"
+            )
         fingerprint = prepared.fingerprint
         if old is not None and old.content_id and old.entry_type == "FILE":
             existing = index.get_content(old.content_id)
@@ -1332,7 +1350,10 @@ class BackupExecutor:
 
     def _resolve_original_path(self, relative_path: bytes) -> bytes:
         if self.current_snapshot_root is None:
-            raise IntegrityError("snapshot root is not set")
+            raise IntegrityError(
+                f"snapshot root is not set: repo_id={self.repo_id!r}, "
+                f"dataset={self.dataset!r}"
+            )
         return os.path.join(self.current_snapshot_root, relative_path.lstrip(b"/"))
 
     def _ensure_scan_checkpoint(self, database: Database) -> None:
@@ -1537,7 +1558,9 @@ class BackupExecutor:
         self._raise_upload_error()
         self._raise_checkpoint_error()
         if self._upload_queue is None:
-            raise IntegrityError("uploader was not started")
+            raise IntegrityError(
+                f"uploader was not started: repo_id={self.repo_id!r}"
+            )
         block = LogicalBlockSource(members)
         object_id = secrets.token_hex(16)
         # Content metadata is written by the producer; object/segment rows are
@@ -1592,7 +1615,13 @@ class BackupExecutor:
                     progress=on_progress,
                 ).info
                 if not uploaded.matches(size=size, sha1=sha1):
-                    raise IntegrityError("uploaded logical block identity mismatch")
+                    raise IntegrityError(
+                        "uploaded logical block identity mismatch: "
+                        f"object_id={object_id!r}, expected_size={size}, "
+                        f"expected_sha1={sha1}, actual_size={uploaded.size}, "
+                        f"actual_sha1={uploaded.sha1}, "
+                        f"remote_file_id={uploaded.file_id!r}"
+                    )
                 remaining = max(0, size - state["done"])
                 if remaining:
                     self._stages.update("UPLOAD", add=remaining)
