@@ -21,13 +21,32 @@ install -d -m 0700 /mnt/tank/nasbackup-state /mnt/tank/nasbackup-restore
 
 在 [docker-compose.yml](../docker-compose.yml) 的 `x-nasbackup` 填写 `dataset`、`source`、`data`、`restore`。`source` 必须等于 ZFS 报告的实际挂载点。镜像从 Debian 13 安装 [zfsutils-linux](https://packages.debian.org/trixie/zfsutils-linux) 用户态二进制包；内核模块由 TrueNAS 宿主提供。
 
+## 2.1 拉取预构建镜像（无需源码）
+
+镜像由 GitHub Actions 在每次推送到 `main` / `master` / `compat/direct-docker-zfs` 时构建并推送到 GHCR：
+
+```text
+ghcr.io/zxcvbnm3057/115-mirror:latest
+```
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+本地不需要 Dockerfile 或源码。镜像为 `linux/amd64`，多阶段构建：构建阶段生成 wheel，运行阶段只保留 Python 运行时、`zfsutils-linux`、`tini` 和应用依赖，不包含编译器、pip 缓存或测试文件。
+
+GHCR 包首次推送后若仍是私有，需要在 GitHub → Packages → `115-mirror` → Package settings 将可见性改为 **Public**；否则先 `docker login ghcr.io`。私有包拉取需要 GitHub PAT（`read:packages`）。
+
 ## 3. 启动、验收和停止
 
 **TrueNAS 宿主管理员 Shell，项目目录。** `docker compose exec` 后的 `nasbackup` 在应用容器内运行。预检失败时先看日志。Web 默认地址为 `http://127.0.0.1:8787`。
 
 ```sh
 docker compose config
-docker compose up -d --build
+docker compose pull
+docker compose up -d
+# 仅从源码本地构建时：docker compose build && docker compose up -d
 docker compose logs --tail 100 nasbackup
 docker compose exec nasbackup nasbackup --config /config/config.toml zfs check
 ```

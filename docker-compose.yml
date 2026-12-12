@@ -6,7 +6,9 @@ x-nasbackup:
   restore: &restore /mnt/tank/nasbackup-restore
 services:
   nasbackup:
-    build: .
+    # Pull the prebuilt multi-stage image; use `build: .` only for local source builds.
+    image: ${NASB_IMAGE:-ghcr.io/zxcvbnm3057/115-mirror:latest}
+    pull_policy: always
     # Host-root access is required for ZFS ioctls and snapshot automounts.
     user: "0:0"
     privileged: true
