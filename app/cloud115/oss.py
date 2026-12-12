@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import time
 import xml.etree.ElementTree as ET
@@ -308,20 +309,26 @@ class OssClient:
 
     @staticmethod
     def _encode_callback(value: str) -> str:
-        """OSS requires callback/callback-var to be base64 encoded."""
-        import base64
-
+        """OSS requires callback/callback-var to be a base64-encoded JSON body."""
         text = str(value).strip()
-        # Accept an already-encoded callback from an SDK-style scheduler.
-        if len(text) % 4 == 0 and text and all(
-            ch.isalnum() or ch in "+/=" for ch in text
-        ):
+        compact = "".join(text.split())
+        # 115 normally returns an already base64-encoded JSON callback.  Accept
+        # that form (also unpadded or with whitespace) so it is not
+        # double-encoded into a URL that OSS cannot parse.
+        candidates = [compact]
+        if "-" in compact or "_" in compact:
+            candidates.append(compact.translate(str.maketrans("-_", "+/")))
+        for candidate in candidates:
+            if not candidate or len(candidate) % 4 == 1:
+                continue
+            padded = candidate + "=" * (-len(candidate) % 4)
             try:
-                decoded = base64.b64decode(text, validate=True)
-                if decoded.startswith(b"{") or decoded.startswith(b"["):
-                    return text
-            except Exception:  # noqa: BLE001 - not base64; encode raw below
-                pass
+                decoded = base64.b64decode(padded, validate=True)
+                parsed = json.loads(decoded.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(parsed, (dict, list)):
+                return base64.b64encode(decoded).decode("ascii")
         return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
     # ------------------------------------------------------------ operations

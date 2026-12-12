@@ -33,6 +33,7 @@ import httpx
 from app.cloud115.api import DriveEntry, Open115Client, UploadInit, UploadToken
 from app.cloud115.errors import (
     OssError,
+    OssPermanentError,
     OssTransientError,
     RemoteNotFoundError,
     UploadVerificationError,
@@ -116,6 +117,14 @@ class UploadResult:
     size: int
     sha1: str
     method: str
+
+
+class UploadCallbackFailedError(UpstreamError):
+    """OSS stored the object but its completion callback did not reach 115."""
+
+    code = "UPLOAD_CALLBACK_FAILED"
+    http_status = 502
+    retryable = True
 
 
 class UploadLedger(Protocol):
@@ -307,7 +316,25 @@ class UploadManager:
             )
             ledger.failed(request, error, uncertain=False)
             raise error
-        return self._transfer(request, init, ledger, progress_callback)
+        # OSS can return HTTP 203 CallbackFailed after it has safely stored the
+        # object.  If 115 did not register the file, retry the whole transfer
+        # once: the callback endpoint is sometimes temporarily unreachable.
+        callback_attempts = max(1, min(2, self.settings.max_retries + 1))
+        for callback_attempt in range(callback_attempts):
+            try:
+                return self._transfer(request, init, ledger, progress_callback)
+            except UploadCallbackFailedError as exc:
+                if callback_attempt + 1 >= callback_attempts:
+                    raise
+                logger.warning(
+                    "OSS callback failed for %s; retrying upload (%d/%d)",
+                    request.file_name,
+                    callback_attempt + 1,
+                    callback_attempts,
+                )
+                self._sleep(max(1.0, self.settings.upload_visibility_delay_seconds))
+                ledger.failed(request, exc, uncertain=True)
+        raise AssertionError("unreachable")
 
     def resume_upload(
         self,
@@ -498,6 +525,23 @@ class UploadManager:
             )
         except RateLimitedError:
             raise
+        except OssPermanentError as exc:
+            if not _is_callback_failed(exc):
+                raise
+            # A 203 CallbackFailed means OSS already stored the object.  If 115
+            # did register it despite the failed callback response, accept it.
+            try:
+                self._verify(request, file_id=init.file_id, pick_code=init.pick_code)
+                progress.add(request.size)
+                notify()
+                return
+            except RateLimitedError:
+                raise
+            except BaseException:
+                raise UploadCallbackFailedError(
+                    "115 OSS callback failed after PutObject; object is stored "
+                    "but 115 did not register the file"
+                ) from exc
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             # The PutObject may have completed even though the response was
             # lost. Reconcile through 115 instead of blindly re-uploading.
@@ -552,7 +596,12 @@ class UploadManager:
             self._complete(
                 request, oss, init, upload_id, uploaded, progress, notify
             )
-        except (RemoteWriteUncertainError, UploadVerificationError, RateLimitedError):
+        except (
+            RemoteWriteUncertainError,
+            UploadVerificationError,
+            RateLimitedError,
+            UploadCallbackFailedError,
+        ):
             # Preserve a resumable session on throttling; in uncertain cases
             # Complete may already have succeeded, so do not abort either.
             raise
@@ -609,6 +658,21 @@ class UploadManager:
             )
         except RateLimitedError:
             raise
+        except OssPermanentError as exc:
+            if not _is_callback_failed(exc):
+                raise
+            # Complete may have assembled the object and only the callback
+            # response failed.  Verify 115 before deciding to retry.
+            try:
+                self._verify(request, file_id=init.file_id, pick_code=init.pick_code)
+                return
+            except RateLimitedError:
+                raise
+            except BaseException:
+                raise UploadCallbackFailedError(
+                    "115 OSS callback failed after Multipart Complete; object is "
+                    "stored but 115 did not register the file"
+                ) from exc
         except (RemoteWriteUncertainError, OssTransientError, TransientUpstreamError) as exc:
             try:
                 self._verify(request, file_id=init.file_id, pick_code=init.pick_code)
@@ -897,8 +961,18 @@ def _uncertain(error: BaseException) -> bool:
     if isinstance(error, RateLimitedError):
         return error.details.get("write_unverified") is True
     return isinstance(
-        error, (RemoteWriteUncertainError, UploadVerificationError, OssTransientError)
+        error,
+        (
+            RemoteWriteUncertainError,
+            UploadVerificationError,
+            OssTransientError,
+            UploadCallbackFailedError,
+        ),
     )
+
+
+def _is_callback_failed(error: BaseException) -> bool:
+    return isinstance(error, OssError) and str(error.upstream_code) == "CallbackFailed"
 
 
 def _resume_as_init(resume: Any) -> UploadInit:

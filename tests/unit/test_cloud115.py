@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import json
 import threading
 import time
 from dataclasses import replace
@@ -7,12 +9,18 @@ from email.utils import formatdate
 import httpx
 import pytest
 
-from app.cloud115.api import Open115Client, UploadInit
+from app.cloud115.api import DriveEntry, Open115Client, UploadInit, UploadToken
 from app.cloud115.download import DownloadState, _content_range_start, _sha1_file
 from app.cloud115.errors import OssPermanentError
+from app.cloud115.models import CallbackData
 from app.cloud115.oss import OssClient, OssCredentials
 from app.cloud115.token import TokenManager, TokenSet, TokenStore
-from app.cloud115.upload import InMemoryUploadLedger, UploadManager, UploadRequest
+from app.cloud115.upload import (
+    InMemoryUploadLedger,
+    UploadCallbackFailedError,
+    UploadManager,
+    UploadRequest,
+)
 from app.config import load_settings
 from app.errors import (
     AuthRequiredError,
@@ -530,3 +538,139 @@ def test_folder_listing_requests_directories(tmp_path):
     ):
         api.list_files("0")
     assert seen.get("show_dir") == "1"
+
+
+def test_callback_base64_is_not_double_encoded():
+    raw = json.dumps(
+        {"callbackUrl": "https://uplb.115.com/3.0/samplecompleteupload.php",
+         "callbackBody": "sha1=${sha1}"}
+    ).encode()
+    padded = base64.b64encode(raw).decode()
+    unpadded = padded.rstrip("=")
+    assert OssClient._encode_callback(padded) == padded
+    assert OssClient._encode_callback(unpadded) == padded
+    assert OssClient._encode_callback(f"  {padded}\n") == padded
+
+
+class _CallbackRetryOss:
+    def __init__(self, *, fail_forever: bool = False):
+        self.calls = 0
+        self.fail_forever = fail_forever
+
+    def put_object(self, *args, **kwargs):
+        self.calls += 1
+        if self.fail_forever or self.calls == 1:
+            raise OssPermanentError(
+                "OSS 203 CallbackFailed: Error status : -1.OSS can not connect "
+                "to your callbackUrl, please check it.",
+                upstream_code="CallbackFailed",
+                http_status=203,
+            )
+        return "etag"
+
+
+class _CallbackRetryClient:
+    def __init__(self, payload, sha1):
+        self.payload = payload
+        self.sha1 = sha1
+        self.folder_calls = 0
+
+    def upload_init(self, **kwargs):
+        return UploadInit(
+            status=1,
+            code=0,
+            pick_code="pick",
+            target="U_1_0",
+            bucket="bucket",
+            object_key="object-key",
+            endpoint="https://oss.example.test",
+            callback=CallbackData("", ""),
+            sign_key="",
+            sign_check="",
+            file_id="",
+        )
+
+    def upload_get_token(self, force: bool = False):
+        return UploadToken(
+            access_key_id="ak",
+            access_key_secret="sk",
+            security_token="sts",
+            expiration=time.time() + 3600,
+            endpoint="https://oss.example.test",
+        )
+
+    def iter_folder(self, parent_id):
+        self.folder_calls += 1
+        if self.folder_calls == 1:
+            return iter(())
+        return iter(
+            [
+                DriveEntry(
+                    file_id="file-id",
+                    parent_id="0",
+                    name="file.bin",
+                    is_folder=False,
+                    size=len(self.payload),
+                    sha1=self.sha1,
+                    pick_code="pick",
+                )
+            ]
+        )
+
+
+def test_callback_failure_verifies_then_retries_transfer(tmp_path, monkeypatch):
+    payload = b"callback-retry-payload"
+    sha1 = hashlib.sha1(payload).hexdigest().upper()
+    settings = settings_for(
+        tmp_path,
+        max_retries=1,
+        upload_visibility_attempts=1,
+        upload_visibility_delay_seconds=0.0,
+    )
+    client = _CallbackRetryClient(payload, sha1)
+    oss = _CallbackRetryOss()
+    sleeps = []
+    with UploadManager(
+        client,
+        settings=settings.cloud115,
+        sleep=sleeps.append,
+    ) as manager:
+        monkeypatch.setattr(manager, "_oss_client", lambda *args: oss)
+        request = UploadRequest(
+            "file.bin", "0", BytesPayloadSource(payload), sha1
+        )
+        ledger = InMemoryUploadLedger()
+        result = manager.upload(request, ledger=ledger)
+    assert oss.calls == 2
+    assert result.file_id == "file-id"
+    assert ledger.result is not None
+    assert sleeps[-1] == 1.0
+
+
+def test_callback_failure_after_last_retry_is_reported(tmp_path, monkeypatch):
+    payload = b"callback-fails-again"
+    sha1 = hashlib.sha1(payload).hexdigest().upper()
+    settings = settings_for(
+        tmp_path,
+        max_retries=1,
+        upload_visibility_attempts=1,
+        upload_visibility_delay_seconds=0.0,
+    )
+    client = _CallbackRetryClient(payload, sha1)
+    oss = _CallbackRetryOss(fail_forever=True)
+    # Keep the verification empty so the retry path is exhausted.
+    client.iter_folder = lambda parent_id: iter(())
+    with UploadManager(
+        client,
+        settings=settings.cloud115,
+        sleep=lambda seconds: None,
+    ) as manager:
+        monkeypatch.setattr(manager, "_oss_client", lambda *args: oss)
+        request = UploadRequest(
+            "file.bin", "0", BytesPayloadSource(payload), sha1
+        )
+        ledger = InMemoryUploadLedger()
+        with pytest.raises(UploadCallbackFailedError, match="callback failed"):
+            manager.upload(request, ledger=ledger)
+    assert oss.calls == 2
+    assert ledger.uncertain is True
