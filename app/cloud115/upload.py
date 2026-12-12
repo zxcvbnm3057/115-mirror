@@ -24,6 +24,7 @@ import hashlib
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -229,12 +230,33 @@ class UploadManager:
         self._rate_limiter = rate_limiter
         self._scheduler = scheduler or getattr(client, "scheduler", None)
         self._rate_lock = threading.Lock()
+        self._latency_lock = threading.Lock()
+        self._latencies: deque[tuple[float, float]] = deque()
         self._sleep = sleep
         self._clock = clock
 
     def close(self) -> None:
         if self._owns_oss_http:
             self._oss_http.close()
+
+    def _record_latency(self, seconds: float) -> None:
+        now = time.monotonic()
+        with self._latency_lock:
+            self._latencies.append((now, max(0.0, float(seconds))))
+            cutoff = now - 60.0
+            while self._latencies and self._latencies[0][0] < cutoff:
+                self._latencies.popleft()
+
+    def latency_seconds(self) -> float:
+        """Rolling average 115 API latency (``upload/init`` round trip)."""
+        now = time.monotonic()
+        with self._latency_lock:
+            cutoff = now - 60.0
+            while self._latencies and self._latencies[0][0] < cutoff:
+                self._latencies.popleft()
+            if not self._latencies:
+                return 0.0
+            return sum(value for _, value in self._latencies) / len(self._latencies)
 
     def __enter__(self) -> UploadManager:
         return self
@@ -389,6 +411,7 @@ class UploadManager:
         sign_val = ""
         pick_code = ""
         for _ in range(4):
+            started = time.monotonic()
             init = self.client.upload_init(
                 file_name=request.file_name,
                 file_size=request.size,
@@ -400,6 +423,7 @@ class UploadManager:
                 sign_key=sign_key,
                 sign_val=sign_val,
             )
+            self._record_latency(time.monotonic() - started)
             pick_code = init.pick_code or pick_code
             challenged = bool(init.sign_key or init.sign_check) or init.code in {
                 700,

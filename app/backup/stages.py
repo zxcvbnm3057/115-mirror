@@ -241,6 +241,51 @@ class SpoolQueue:
             os.unlink(self.path)
 
 
+class AdaptiveBlockSize:
+    """Choose a logical-block/pack target from upload speed and latency.
+
+    The target aims to cover a short upload window while amortising round-trip
+    latency.  Higher latency grows the target so one request spends less time
+    waiting on round trips; lower speed shrinks it so a slow upload still makes
+    visible progress.  The configured logical-block maximum is the hard ceiling.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_bytes: int,
+        max_bytes: int,
+        base_seconds: float = 2.0,
+        latency_factor: float = 4.0,
+        adjust_interval: float = 2.0,
+        now: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.min_bytes = max(1, int(min_bytes))
+        self.max_bytes = max(self.min_bytes, int(max_bytes))
+        self.base_seconds = max(0.1, float(base_seconds))
+        self.latency_factor = max(0.0, float(latency_factor))
+        self._adjust_interval = max(0.2, float(adjust_interval))
+        self._now = now
+        self._target = self.max_bytes
+        self._last_adjust = now()
+
+    @property
+    def target_bytes(self) -> int:
+        return self._target
+
+    def update(self, upload_bps: float, latency_seconds: float) -> int:
+        if upload_bps <= 0:
+            return self._target
+        now = self._now()
+        if now - self._last_adjust < self._adjust_interval:
+            return self._target
+        self._last_adjust = now
+        seconds = self.base_seconds + self.latency_factor * max(0.0, latency_seconds)
+        target = int(upload_bps * seconds)
+        self._target = max(self.min_bytes, min(self.max_bytes, target))
+        return self._target
+
+
 class ByteUploadQueue:
     """A bounded upload queue whose limit is measured in bytes.
 
@@ -390,6 +435,15 @@ class UploadBufferController:
             return 0.0
         span = max(1.0, min(self._window, now - series[0][0]))
         return self._total(series) / span
+
+    def metrics(self) -> tuple[float, float]:
+        """Return ``(upload_bps, average_wait)`` from the rolling window."""
+        now = self._now()
+        with self._lock:
+            self._prune(now)
+            waits = [value for _, value in self._waits]
+            avg_wait = sum(waits) / len(waits) if waits else 0.0
+            return self._rate(self._bytes, now), avg_wait
 
     def maybe_adjust(self) -> tuple[int, float, float]:
         """Return ``(capacity_bytes, upload_bps, average_wait)``."""

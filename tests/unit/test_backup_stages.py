@@ -1,4 +1,5 @@
 from app.backup.stages import (
+    AdaptiveBlockSize,
     ByteUploadQueue,
     SpoolQueue,
     StageTracker,
@@ -96,3 +97,20 @@ def test_spool_queue_preserves_order_and_cleans_up(tmp_path):
     assert spool.get() is None
     spool.close()
     assert not path.exists()
+
+
+def test_adaptive_block_size_uses_speed_and_latency():
+    clock = [0.0]
+    blocks = AdaptiveBlockSize(
+        min_bytes=1 * MIB,
+        max_bytes=256 * MIB,
+        adjust_interval=2.0,
+        now=lambda: clock[0],
+    )
+    assert blocks.target_bytes == 256 * MIB
+    clock[0] = 3.0
+    assert blocks.update(10 * MIB, 0.1) == int(10 * MIB * (2.0 + 0.4))
+    clock[0] = 6.0
+    assert blocks.update(10 * MIB, 1.0) == int(10 * MIB * (2.0 + 4.0))
+    clock[0] = 9.0
+    assert blocks.update(0.1 * MIB, 0.0) == 1 * MIB

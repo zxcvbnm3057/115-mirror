@@ -100,7 +100,7 @@
           </select>
         </span>
       </label>
-      <p class="field-help" id="new-task-split-help">大文件按此大小分片；留空使用系统默认值（{{ default_block_value }} {{ default_block_unit }}）。</p>
+      <p class="field-help" id="new-task-split-help">大文件分片大小上限；实际分片/合包大小会根据最近上传速度与网络延迟自适应，留空使用系统默认值（{{ default_block_value }} {{ default_block_unit }}）。</p>
     </div>
     <div class="form-field">
       <label>分片字节浮动比例<input type="number" name="split_jitter_ratio" min="0" max="0.95" step="0.05" value="{{ f.get('split_jitter_ratio', '') }}" placeholder="{{ default_split_jitter }}" data-hint="{{ default_split_jitter }}" aria-describedby="new-task-split-jitter-help"></label>
@@ -117,7 +117,7 @@
           </select>
         </span>
       </label>
-      <p class="field-help" id="new-task-pack-help">仅小于或等于上限的小文件参与合包；留空使用系统默认值（{{ default_small_value }} {{ default_small_unit }}）。</p>
+      <p class="field-help" id="new-task-pack-help">小于或等于上限的小文件参与合包；实际目标包大小会按上传速度与延迟自适应，留空使用系统默认值（{{ default_small_value }} {{ default_small_unit }}）。</p>
     </div>
     <div class="form-field">
       <label>合包字节浮动比例<input type="number" name="pack_jitter_ratio" min="0" max="0.95" step="0.05" value="{{ f.get('pack_jitter_ratio', '') }}" placeholder="{{ default_pack_jitter }}" data-hint="{{ default_pack_jitter }}" aria-describedby="new-task-pack-jitter-help"></label>

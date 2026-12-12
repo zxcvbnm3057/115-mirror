@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource, jittered_size
 from app.backup.scanner import ScanReport, SnapshotScanner
 from app.backup.stages import (
+    AdaptiveBlockSize,
     ByteUploadQueue,
     SpoolQueue,
     StageTracker,
@@ -180,6 +181,14 @@ class BackupExecutor:
         )
         if self.logical_block_max <= BLOCK_HEADER_SIZE:
             raise ValidationError("logical_block_max_bytes is too small")
+        adaptive_min = min(
+            self.logical_block_max,
+            max(1024 * 1024, self.small_file_max + BLOCK_HEADER_SIZE),
+        )
+        self._block_size = AdaptiveBlockSize(
+            min_bytes=adaptive_min,
+            max_bytes=self.logical_block_max,
+        )
         legacy_jitter = float(
             ledger.get_config(
                 "block_size_jitter_ratio",
@@ -277,6 +286,33 @@ class BackupExecutor:
             state=state,
         )
         self._report("PROCESSING", force=force)
+
+    def _block_target(self) -> int:
+        """Adaptive logical-block/pack size for the current network."""
+        bps = 0.0
+        if self._upload_controller is not None:
+            bps, _ = self._upload_controller.metrics()
+        latency = 0.0
+        getter = getattr(self.storage, "upload_latency_seconds", None)
+        if callable(getter):
+            with contextlib.suppress(Exception):
+                latency = float(getter())
+        previous = self._block_size.target_bytes
+        target = self._block_size.update(bps, latency)
+        if target != previous:
+            self._stages.update(
+                "PACK",
+                message=f"目标包大小 {target / (1024 * 1024):.1f} MiB",
+            )
+            logger.info(
+                "adaptive block target: %.1f -> %.1f MiB "
+                "(egress %.2f MiB/s, latency %.3fs)",
+                previous / (1024 * 1024),
+                target / (1024 * 1024),
+                bps / (1024 * 1024),
+                latency,
+            )
+        return target
 
     def _update_task(self, task_id: str, **fields: Any) -> None:
         self.ledger.update_task(task_id, **fields)
@@ -656,17 +692,18 @@ class BackupExecutor:
         header_raw = prepared.header
         cipher_size = prepared.cipher_size
         self._stages.start("PACK")
+        target = self._block_target()
         can_pack = (
             self.pack_enabled
             and cipher_size <= self.small_file_max
-            and BLOCK_HEADER_SIZE + cipher_size <= self.logical_block_max
+            and BLOCK_HEADER_SIZE + cipher_size <= target
         )
         if can_pack:
             if not self._pending:
                 self._pending_target = max(
                     BLOCK_HEADER_SIZE + cipher_size,
                     BLOCK_HEADER_SIZE + jittered_size(
-                        self.logical_block_max - BLOCK_HEADER_SIZE,
+                        target - BLOCK_HEADER_SIZE,
                         self.pack_jitter,
                     ),
                 )
@@ -678,7 +715,7 @@ class BackupExecutor:
                 self._pending_target = max(
                     BLOCK_HEADER_SIZE + cipher_size,
                     BLOCK_HEADER_SIZE + jittered_size(
-                        self.logical_block_max - BLOCK_HEADER_SIZE,
+                        target - BLOCK_HEADER_SIZE,
                         self.pack_jitter,
                     ),
                 )
@@ -747,7 +784,8 @@ class BackupExecutor:
             return
         segment_no = 0
         offset = 0
-        nominal = self.logical_block_max - BLOCK_HEADER_SIZE
+        target = self._block_target()
+        nominal = target - BLOCK_HEADER_SIZE
         while offset < source.size:
             length = min(
                 source.size - offset,

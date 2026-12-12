@@ -46,6 +46,10 @@ class Cloud115ObjectStorage:
         self.downloader = downloader
         self.settings = settings or client.settings
 
+    def upload_latency_seconds(self) -> float:
+        """Recent 115 API latency, used for adaptive block/pack sizing."""
+        return self.uploader.latency_seconds()
+
     # ------------------------------------------------------------- folders
     def ensure_folder(self, parent_id: str, name: str) -> RemoteFileInfo:
         return self.client.ensure_folder(parent_id, name).to_remote_file()
