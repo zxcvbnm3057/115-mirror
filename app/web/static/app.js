@@ -54,6 +54,22 @@
       if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MiB`;
       return `${(n / 1073741824).toFixed(1)} GiB`;
     };
+    const fmtEta = (seconds) => {
+      if (seconds === null || seconds === undefined) return "—";
+      const total = Math.max(0, Math.round(seconds));
+      if (total < 60) return `${total} 秒`;
+      if (total < 3600) return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+      return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分`;
+    };
+    const rateCell = (job) => {
+      if (!job.rate_bps || job.rate_bps <= 0) return "—";
+      const direction = job.kind === "backup" ? "上传" : job.kind === "restore" ? "下载" : "速率";
+      let text = `${esc(direction)} ${esc(fmtBytes(job.rate_bps))}/s`;
+      if (job.eta_seconds !== null && job.eta_seconds !== undefined) {
+        text += `<br><span class="muted">剩余 ${esc(fmtEta(job.eta_seconds))}</span>`;
+      }
+      return text;
+    };
     const progressCell = (job) => {
       if (!job.total) return job.done ? esc(fmtBytes(job.done)) : "—";
       if (job.total <= 1048576) return `${esc(job.done)} / ${esc(job.total)}`;
@@ -63,7 +79,7 @@
     };
     const render = (jobs) => {
       if (!jobs.length) {
-        body.innerHTML = '<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
+        body.innerHTML = '<tr><td colspan="9" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
         return;
       }
       body.innerHTML = jobs.map((job) => {
@@ -73,7 +89,8 @@
         return `<tr><td><code class="tiny">${esc(job.job_id)}</code></td><td>${esc(job.repo_id)}</td>` +
           `<td>${esc(label(job.kind, kinds))}</td><td>${esc(label(job.phase, phases))}</td>` +
           `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span></td>` +
-          `<td>${progress}</td><td class="small">${esc(job.error || job.message)}</td>` +
+          `<td>${progress}</td><td class="small">${rateCell(job)}</td>` +
+          `<td class="small">${esc(job.error || job.message)}</td>` +
           `<td class="small">${esc(started)}</td></tr>`;
       }).join("");
     };

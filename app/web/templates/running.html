@@ -12,7 +12,7 @@
 {% endif %}{% endfor %}
 <section class="panel" data-running-poll="1" data-timezone="{{ display_timezone }}" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
   <div class="table-wrap"><table>
-    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>当前阶段</th><th>状态</th><th>进度</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
+    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>当前阶段</th><th>状态</th><th>进度</th><th>速率 / 预计剩余</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
     <tbody id="running-body">
     {% for job in jobs %}
       <tr>
@@ -25,9 +25,15 @@
           {% elif job.total %}{{ job.done }} / {{ job.total }}
           {% else %}{{ job.done if job.done else '—' }}{% endif %}
         </td>
+        <td class="small">
+          {% if job.rate_bps and job.rate_bps > 0 %}
+            {{ '上传' if job.kind == 'backup' else '下载' if job.kind == 'restore' else '速率' }} {{ job.rate_bps | sizeformat }}/s
+            {% if job.eta_seconds is not none %}<br><span class="muted">剩余 {{ job.eta_seconds | duration }}</span>{% endif %}
+          {% else %}—{% endif %}
+        </td>
         <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
       </tr>
-    {% else %}<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="9" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>

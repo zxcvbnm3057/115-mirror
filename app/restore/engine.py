@@ -77,6 +77,7 @@ class RestoreExecutor:
         cancel_event: threading.Event | None = None,
         pause_event: threading.Event | None = None,
         pause_callback: Callable[[bool], None] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> None:
         self.index = index
         self.storage = storage
@@ -89,6 +90,7 @@ class RestoreExecutor:
         self.cancel_event = cancel_event
         self.pause_event = pause_event
         self.pause_callback = pause_callback
+        self.progress_callback = progress_callback
         self._paused_reported = False
         self._downloader = getattr(storage, "downloader", None)
 
@@ -102,11 +104,39 @@ class RestoreExecutor:
         self._check_control()
         # The DB range scan is a byte prefix match, so enforce a component boundary.
         prefix = b"/" + b"/".join(_entry_parts(prefix))
+        total_bytes = self._total_plaintext_bytes(snapshot_id, prefix)
         with self._open_target_root() as root_fd:
-            return self._restore_tree(root_fd, snapshot_id, prefix)
+            return self._restore_tree(
+                root_fd, snapshot_id, prefix, total_bytes=total_bytes
+            )
 
-    def _restore_tree(self, root_fd: int, snapshot_id: str, prefix: bytes) -> RestoreReport:
+    def _total_plaintext_bytes(self, snapshot_id: str, prefix: bytes) -> int:
+        total = 0
+        entries = self.index.view_entries(snapshot_id, prefix=prefix)
+        with contextlib.closing(entries):
+            for entry in entries:
+                if entry.version.entry_type != "FILE" or not entry.version.content_id:
+                    continue
+                content = self.index.get_content(entry.version.content_id)
+                if content is not None:
+                    total += int(content.plaintext_size)
+        return total
+
+    def _report_progress(self, done: int, total: int, message: str) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(int(done), int(total), message)
+
+    def _restore_tree(
+        self,
+        root_fd: int,
+        snapshot_id: str,
+        prefix: bytes,
+        *,
+        total_bytes: int = 0,
+    ) -> RestoreReport:
         files = directories = symlinks = 0
+        done_bytes = 0
+        self._report_progress(0, total_bytes, "restoring")
         skipped: list[str] = []
         failures: list[str] = []
         directory_attrs: list[tuple[tuple[bytes, ...], EntryVersion, tuple[int, int]]] = []
@@ -152,6 +182,11 @@ class RestoreExecutor:
                     raise
                 except Exception as exc:  # noqa: BLE001 - per-path isolation
                     failures.append(f"{relative!r}: {type(exc).__name__}: {exc}")
+                if entry.version.entry_type == "FILE" and entry.version.content_id:
+                    content = self.index.get_content(entry.version.content_id)
+                    if content is not None:
+                        done_bytes += int(content.plaintext_size)
+                self._report_progress(done_bytes, total_bytes, "restoring")
         if cancelled:
             raise OperationCancelled("restore cancelled")
         if not matched and prefix != b"/":

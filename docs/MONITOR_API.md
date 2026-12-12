@@ -44,7 +44,8 @@ curl -s -H "Authorization: Bearer $TOKEN" http://192.168.137.70:8787/api/monitor
       "status": "RUNNING|COMPLETED|FAILED|CANCELLED|BLOCKED",
       "message": "…", "done": 0, "total": 0,
       "started_at": 0.0, "updated_at": 0.0, "finished_at": null,
-      "error": "", "metrics": {}
+      "error": "", "metrics": {},
+      "rate_bps": 0.0, "eta_seconds": null
     }
   ],
   "tasks": [
@@ -75,6 +76,12 @@ curl -s -H "Authorization: Bearer $TOKEN" http://192.168.137.70:8787/api/monitor
   "alerts": [{"ts_ns": 0, "event": "…", "severity": "…", "repo_id": "…", "message": "…", "details": {}}]
 }
 ```
+
+## 速率与预计时间
+
+- `rate_bps`：当前任务速率，字节/秒。`kind=backup` 时是上传速率，`kind=restore` 时是下载速率。
+- `eta_seconds`：预计剩余秒数；数据不足、暂停或已完成时可能为 `null` 或 `0`。
+- 两者由服务端滑动平均计算，UI 的“运行状态”页和本接口使用同一份字段；轮询间隔建议 1–2 秒。
 
 ## 轮询建议
 

@@ -100,6 +100,8 @@ class ProgressRecord:
     finished_at: float | None = None
     error: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
+    rate_bps: float = 0.0
+    eta_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +118,10 @@ class ProgressRecord:
             "finished_at": self.finished_at,
             "error": self.error,
             "metrics": dict(self.metrics),
+            "rate_bps": round(float(self.rate_bps), 2),
+            "eta_seconds": (
+                None if self.eta_seconds is None else round(float(self.eta_seconds), 1)
+            ),
         }
 
 
@@ -163,14 +169,36 @@ class ProgressRegistry:
             record = self._jobs.get(job_id)
             if record is None:
                 return
+            now = time.time()
+            new_phase = phase if phase is not None else record.phase
+            new_done = int(done) if done is not None else record.done
+            new_total = int(total) if total is not None else record.total
+            rate = record.rate_bps
+            eta = record.eta_seconds
+            if new_phase == "PAUSED" or record.status != "RUNNING":
+                rate = 0.0
+                eta = None
+            elif done is not None and new_done > record.done:
+                elapsed = now - record.updated_at
+                if elapsed > 0.05:
+                    instant = (new_done - record.done) / elapsed
+                    rate = instant if rate <= 0 else 0.7 * rate + 0.3 * instant
+                    if new_total > new_done and rate > 0:
+                        eta = (new_total - new_done) / rate
+                    else:
+                        eta = None
+            elif new_total > new_done and rate > 0:
+                eta = (new_total - new_done) / rate
             self._jobs[job_id] = replace(
                 record,
-                phase=phase if phase is not None else record.phase,
+                phase=new_phase,
                 message=message if message is not None else record.message,
-                done=int(done) if done is not None else record.done,
-                total=int(total) if total is not None else record.total,
-                updated_at=time.time(),
+                done=new_done,
+                total=new_total,
+                updated_at=now,
                 metrics={**record.metrics, **(metrics or {})},
+                rate_bps=rate,
+                eta_seconds=eta,
             )
 
     def finish(
@@ -196,6 +224,8 @@ class ProgressRegistry:
                 updated_at=now,
                 finished_at=now,
                 metrics={**record.metrics, **(metrics or {})},
+                rate_bps=0.0,
+                eta_seconds=0.0,
             )
 
     def get(self, job_id: str) -> ProgressRecord | None:
@@ -623,6 +653,13 @@ class AppContext:
                             job_id,
                             phase="PAUSED" if paused else "RESTORING",
                             message="restore paused" if paused else "restoring",
+                        ),
+                        progress_callback=lambda done, total, message: self.progress.update(
+                            job_id,
+                            phase="RESTORING",
+                            done=done,
+                            total=total,
+                            message=message,
                         ),
                     ).restore(
                         snapshot_id,
