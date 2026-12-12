@@ -82,8 +82,8 @@
       <p class="muted small">备份并发由 115 账号级设置控制：<strong>{{ request.state.settings.cloud115.account_concurrency }}</strong>（设置 → 115 应用配置）。</p>
       <h3>文件分块与合包</h3>
       <div class="grid2">
-        <label class="check"><input type="checkbox" name="split_enabled" value="yes"> 启用大文件分块</label>
-        <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes"> 启用小文件合包</label>
+        <label class="check"><input type="checkbox" name="split_enabled" value="yes" {% if split_enabled %}checked{% endif %}> 启用大文件分块</label>
+        <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes" {% if pack_small_files_enabled %}checked{% endif %}> 启用小文件合包</label>
       </div>
       <div class="grid2">
         <div class="form-field">

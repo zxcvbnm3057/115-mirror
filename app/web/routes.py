@@ -714,6 +714,17 @@ def task_detail(request: Request, repo_id: str):
     )
     block_value, block_unit = size_parts(int(block_bytes))
     small_value, small_unit = size_parts(int(small_bytes))
+    split_enabled = bool(
+        handle.ledger.get_config(
+            "split_enabled", ctx.settings.resources.split_enabled
+        )
+    )
+    pack_enabled = bool(
+        handle.ledger.get_config(
+            "pack_small_files_enabled",
+            ctx.settings.resources.pack_small_files_enabled,
+        )
+    )
     return render(
         request,
         "task_detail.html",
@@ -728,6 +739,8 @@ def task_detail(request: Request, repo_id: str):
         size_units=list(SIZE_UNITS),
         block_size=(block_value, block_unit),
         small_size=(small_value, small_unit),
+        split_enabled=split_enabled,
+        pack_small_files_enabled=pack_enabled,
         split_jitter=handle.ledger.get_config(
             "split_jitter_ratio", legacy_jitter
         ),

@@ -365,6 +365,53 @@ def test_create_task_with_mock_zfs(tmp_path):
         assert key not in audit
 
 
+def test_task_detail_syncs_split_and_pack_state(tmp_path):
+    storage = InMemoryObjectStorage()
+    root_id = storage.add_folder("task-root")
+    settings = settings_for(tmp_path, zfs=True)
+    app = create_app(settings=settings, storage_override=storage)
+    key = "ef" * 32
+    with TestClient(app) as client:
+        setup_admin(client)
+        page = client.get("/tasks/new")
+        csrf = extract_csrf(page.text)
+        created = client.post(
+            "/tasks/new",
+            data={
+                "name": "split task",
+                "dataset": "tank/web",
+                "remote_root_id": root_id,
+                "dataset_key": key,
+                "dataset_key_confirm": "yes",
+                "split_enabled": "yes",
+                "pack_small_files_enabled": "yes",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert created.status_code == 303
+        location = created.headers["location"]
+        detail = client.get(location)
+        assert 'name="split_enabled" value="yes" checked' in detail.text
+        assert 'name="pack_small_files_enabled" value="yes" checked' in detail.text
+        csrf = extract_csrf(detail.text)
+        saved = client.post(
+            location.split("?")[0] + "/settings",
+            data={
+                "schedule_cron": "",
+                "schedule_utc_offset_minutes": "0",
+                "max_remote_snapshots": "",
+                "full_hash_interval_days": "30",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert saved.status_code == 303
+        detail = client.get(location.split("?")[0])
+        assert 'name="split_enabled" value="yes" checked' not in detail.text
+        assert 'name="pack_small_files_enabled" value="yes" checked' not in detail.text
+
+
 def test_task_subdir_browser_api(tmp_path):
     storage = InMemoryObjectStorage()
     settings = settings_for(tmp_path, zfs=True)
