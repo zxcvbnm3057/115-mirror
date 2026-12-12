@@ -176,6 +176,48 @@ def run_backup(env):
     return executor.run()
 
 
+def test_backup_reports_independent_stage_progress(env):
+    adapter = env["adapter"]
+    adapter.runner.set_live_tree(
+        "tank/data",
+        {
+            b"stage-a.bin": b"A" * 2048,
+            b"stage-b.bin": b"B" * 4096,
+        },
+    )
+    updates = []
+
+    def progress(phase, done, total, message, *, metrics=None):
+        if metrics and "stages" in metrics:
+            updates.append(metrics["stages"])
+
+    executor = BackupExecutor(
+        repo_id="backuprepo",
+        dataset="tank/data",
+        source_subdir="",
+        database=env["db"],
+        index=env["index"],
+        ledger=env["ledger"],
+        layout=env["layout"],
+        storage=env["storage"],
+        zfs=adapter,
+        settings=env["settings"],
+        repo_key=env["repo_key"],
+        work_dir=env["tmp"] / "work",
+        progress=progress,
+    )
+    executor.run()
+    assert updates
+    last = updates[-1]
+    assert set(last) == {"SCAN", "HASH", "PACK", "UPLOAD"}
+    assert last["SCAN"]["done"] >= 2
+    assert last["HASH"]["done"] == 2048 + 4096
+    assert last["PACK"]["done"] > 0
+    assert last["UPLOAD"]["done"] == last["UPLOAD"]["total"] > 0
+    assert last["UPLOAD"]["state"] == "done"
+    assert last["SCAN"]["done"] != last["HASH"]["done"]
+
+
 def _live_tree(env):
     return {
         b"a.txt": b"alpha",

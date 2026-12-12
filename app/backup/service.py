@@ -107,7 +107,14 @@ class ExecutableBackupEngine:
             )
         zfs = ZfsAdapter(replace(effective.zfs, dataset=record.dataset))
 
-        def progress(phase: str, done: int, total: int, message: str) -> None:
+        def progress(
+            phase: str,
+            done: int,
+            total: int,
+            message: str,
+            *,
+            metrics: dict | None = None,
+        ) -> None:
             if cancel_event.is_set():
                 raise OperationCancelled("backup cancelled")
             ctx.progress.update(
@@ -116,6 +123,7 @@ class ExecutableBackupEngine:
                 done=done,
                 total=total,
                 message=message,
+                metrics=metrics,
             )
 
         executor = BackupExecutor(

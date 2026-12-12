@@ -2,7 +2,35 @@
 {% import "ui_labels.html" as ui %}
 {% block title %}运行状态 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>运行状态</h1><p class="muted">查看备份、恢复和维护任务的进度。列表每 2 秒更新，服务重启后不保留此列表。</p></div></div>
+{% macro backup_stages(job) -%}
+  {% set stages = (job.metrics or {}).get('stages') or {} %}
+  {% if stages %}
+  <div class="stage-list">
+    {% for key in ['SCAN', 'HASH', 'PACK', 'UPLOAD'] %}
+      {% set stage = stages.get(key) or {} %}
+      {% set done = stage.get('done', 0) %}
+      {% set total = stage.get('total', 0) %}
+      {% set state = stage.get('state', 'pending') %}
+      {% set pct = ((done * 100) // total) if total and total > 0 else 0 %}
+      <div class="stage-row stage-{{ state }}">
+        <span class="stage-name">{{ stage.get('label', key) }}</span>
+        <span class="stage-meta">
+          {% if stage.get('unit') == 'entries' %}
+            {% if total %}{{ done }} / {{ total }} 项 · {{ pct }}%
+            {% else %}{{ done }} 项{% endif %}
+          {% elif total and done < total %}{{ ui.bytesize(done) }} / {{ ui.bytesize(total) }} · {{ pct }}%
+          {% elif done %}{{ ui.bytesize(done) }}（完成）
+          {% elif state == 'done' %}完成
+          {% else %}等待中{% endif %}
+          {% if stage.get('rate_bps') and stage.get('state') == 'running' and stage.get('unit') == 'bytes' %} · {{ ui.bytesize(stage.rate_bps) }}/s{% endif %}
+        </span>
+        <progress class="stage-progress" max="100"{% if total %} value="{{ pct }}"{% endif %}></progress>
+      </div>
+    {% endfor %}
+  </div>
+  {% else %}<span class="muted small">等待实时阶段数据…</span>{% endif %}
+{%- endmacro %}
+<div class="page-head"><div><h1>运行状态</h1><p class="muted">通过 WebSocket 实时更新。备份按扫描、Hash、打包、上传四个阶段分别显示进度。</p></div></div>
 {% for job in jobs %}{% if job.kind == 'restore' and job.status == 'RUNNING' %}
 <div class="button-row">
   <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停恢复</button></form>
@@ -10,20 +38,24 @@
   <form method="post" action="/restore/control" class="inline" data-confirm="取消会停止当前恢复；已写入的目标文件可能保留。确定继续？"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="cancel"><button class="danger" type="submit">取消恢复</button></form>
 </div>
 {% endif %}{% endfor %}
-<section class="panel" data-running-poll="1" data-timezone="{{ display_timezone }}" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
+<section class="panel" data-running-poll="1" data-ws-url="/ws/running" data-timezone="{{ display_timezone }}" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
+  <div class="conn-state" id="running-connection">正在连接实时进度…</div>
   <div class="table-wrap"><table>
-    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>当前阶段</th><th>状态</th><th>进度</th><th>速率 / 预计剩余</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
+    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>状态</th><th>阶段进度</th><th>速率 / 预计剩余</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
     <tbody id="running-body">
     {% for job in jobs %}
       <tr>
-        <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ ui.label(job.kind, ui.kinds) }}</td><td>{{ ui.phase(job.phase) }}</td>
+        <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ ui.label(job.kind, ui.kinds) }}</td>
         <td>{{ ui.status(job.status) }}</td>
         <td>
-          {% if job.total and job.total > 1048576 %}
-            <div class="progress-line">{{ ui.bytesize(job.done) }} / {{ ui.bytesize(job.total) }} · {{ (job.done * 100) // job.total }}%</div>
-            <progress class="progress" max="{{ job.total }}" value="{{ job.done }}"></progress>
-          {% elif job.total %}{{ job.done }} / {{ job.total }}
-          {% else %}{{ job.done if job.done else '—' }}{% endif %}
+          {% if job.kind == 'backup' %}{{ backup_stages(job) }}
+          {% else %}
+            {% if job.total and job.total > 1048576 %}
+              <div class="progress-line">{{ ui.bytesize(job.done) }} / {{ ui.bytesize(job.total) }} · {{ (job.done * 100) // job.total }}%</div>
+              <progress class="progress" max="{{ job.total }}" value="{{ job.done }}"></progress>
+            {% elif job.total %}{{ job.done }} / {{ job.total }}
+            {% else %}{{ job.done if job.done else '—' }}{% endif %}
+          {% endif %}
         </td>
         <td class="small">
           {% if job.rate_bps and job.rate_bps > 0 %}
@@ -33,7 +65,7 @@
         </td>
         <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
       </tr>
-    {% else %}<tr><td colspan="9" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>

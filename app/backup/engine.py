@@ -23,10 +23,15 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource, jittered_size
 from app.backup.scanner import ScanReport, SnapshotScanner
+from app.backup.stages import (
+    AdaptiveUploadQueue,
+    StageTracker,
+    UploadBufferController,
+)
 from app.config import Settings
 from app.crypto.file import (
     EncryptedFileSource,
@@ -45,8 +50,12 @@ from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
 from app.database.schema import TaskStatus
 from app.errors import (
-    AppError, BlockedError, IntegrityError, OperationCancelled,
-    RateLimitedError, ValidationError,
+    AppError,
+    BlockedError,
+    IntegrityError,
+    OperationCancelled,
+    RateLimitedError,
+    ValidationError,
 )
 from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
@@ -58,7 +67,16 @@ from app.utils.time import utc_now_ns
 
 logger = logging.getLogger(__name__)
 
-ProgressSink = Callable[[str, int, int, str], None]
+class ProgressSink(Protocol):
+    def __call__(
+        self,
+        phase: str,
+        done: int,
+        total: int,
+        message: str,
+        *,
+        metrics: dict[str, Any] | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +88,13 @@ class _PendingMember:
     plaintext_size: int
     plaintext_sha1: str
     plaintext_blake3: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedContent:
+    fingerprint: Any
+    header: bytes
+    cipher_size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,11 +200,21 @@ class BackupExecutor:
         self._pending_bytes = 0
         self._pending_target = 0
         self._faulted_objects: set[str] = set()
-        self._upload_queue: queue.Queue[Any] | None = None
-        self._upload_thread: threading.Thread | None = None
+        self._upload_queue: AdaptiveUploadQueue | None = None
+        self._upload_workers: list[threading.Thread] = []
+        self._upload_controller: UploadBufferController | None = None
         self._upload_error: BaseException | None = None
         self._upload_results: list[Any] = []
+        self._result_lock = threading.RLock()
+        self._layout_lock = threading.RLock()
         self._open_sources: list[Any] = []
+        self._stages = StageTracker()
+        self._scan_queue: queue.Queue[Any] | None = None
+        self._prepared_queue: queue.Queue[Any] | None = None
+        self._scanner_thread: threading.Thread | None = None
+        self._hasher_thread: threading.Thread | None = None
+        self._pipeline_stop = threading.Event()
+        self._last_progress_emit = 0.0
         with contextlib.suppress(Exception):
             self._faulted_objects = {
                 fault.object_id for fault in ledger.active_faults()
@@ -188,10 +223,61 @@ class BackupExecutor:
 
     # ------------------------------------------------------------------ utils
     def _report(
-        self, phase: str, done: int = 0, total: int = 0, message: str = ""
+        self,
+        phase: str,
+        done: int = 0,
+        total: int = 0,
+        message: str = "",
+        *,
+        force: bool = False,
     ) -> None:
-        if self.progress is not None:
+        if self.progress is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_progress_emit < 0.1:
+            return
+        self._last_progress_emit = now
+        stages = self._stages.snapshot()
+        if done == 0 and total == 0:
+            upload = stages["UPLOAD"]
+            if upload["total"]:
+                done, total = upload["done"], upload["total"]
+            else:
+                pack = stages["PACK"]
+                if pack["done"]:
+                    done, total = pack["done"], pack["total"] or pack["done"]
+                else:
+                    scan = stages["SCAN"]
+                    done, total = scan["done"], scan["total"] or scan["done"]
+        metrics = {"stages": stages}
+        try:
+            self.progress(phase, done, total, message, metrics=metrics)
+        except TypeError:
+            # Keep compatibility with simple external progress sinks.
             self.progress(phase, done, total, message)
+
+    def _stage(
+        self,
+        key: str,
+        *,
+        add: int = 0,
+        done: int | None = None,
+        total: int | None = None,
+        add_total: int = 0,
+        message: str | None = None,
+        state: str | None = None,
+        force: bool = False,
+    ) -> None:
+        self._stages.update(
+            key,
+            add=add,
+            done=done,
+            total=total,
+            add_total=add_total,
+            message=message,
+            state=state,
+        )
+        self._report("PROCESSING", force=force)
 
     def _update_task(self, task_id: str, **fields: Any) -> None:
         self.ledger.update_task(task_id, **fields)
@@ -262,7 +348,7 @@ class BackupExecutor:
                 snapshot.name,
                 subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
             )
-            self._report("SCANNING", message=f"scanning {root}")
+            self._report("SCANNING", message=f"scanning {root}", force=True)
             self.current_snapshot_root = os.fsencode(root)
 
             candidate_path = self.database.path.parent / (
@@ -288,16 +374,19 @@ class BackupExecutor:
                 else None
             )
             diff_deletions: set[bytes] | None = None
+            scan_total = 0
             if incremental is None:
                 self._used_full_scan = True
                 scan_iterator = scanner.scan()
-                self._report("SCANNING", message=f"full scan of {root}")
+                self._report("PROCESSING", message=f"full scan of {root}", force=True)
             else:
                 candidates, diff_deletions = incremental
+                scan_total = len(candidates)
                 scan_iterator = scanner.scan_paths(candidates)
                 self._report(
-                    "SCANNING",
-                    message=f"incremental scan: {len(candidates)} candidates",
+                    "PROCESSING",
+                    message=f"incremental scan: {scan_total} candidates",
+                    force=True,
                 )
             snapshot_id = uuid.uuid4().hex
             commit_order = (previous.commit_order + 1) if previous else 1
@@ -306,10 +395,11 @@ class BackupExecutor:
             entries: list[tuple[bytes, str, str | None]] = []
             seen_paths: set[bytes] = set()
             entry_count = 0
+            self._start_pipeline(scan_iterator, scan_total=scan_total)
             self._update_task(task_id, phase="PROCESSING")
-            # Streaming scan/processing: only the previous path->version map
-            # and the pending delta are held, not the full scanned tree.
-            for number, item in enumerate(scan_iterator, start=1):
+            # Streaming pipeline: scanning, hashing, packing and uploading run
+            # concurrently; only this thread mutates the candidate index.
+            for number, (item, prepared) in enumerate(self._iter_prepared(), start=1):
                 self._wait_if_paused()
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise OperationCancelled("backup cancelled")
@@ -317,8 +407,8 @@ class BackupExecutor:
                 self.files += 1 if item.entry_type == "FILE" else 0
                 seen_paths.add(item.path)
                 old = old_view.get(item.path)
-                content_id = self._content_for_entry(
-                    candidate_index, item, old
+                content_id = self._content_for_prepared(
+                    candidate_index, item, old, prepared
                 )
                 version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
                 version = EntryVersion(
@@ -343,25 +433,17 @@ class BackupExecutor:
                     versions.append(version)
                     entries.append((item.path, "UPSERT", version_id))
                 if number % 200 == 0:
-                    self._report(
-                        "PROCESSING",
-                        done=number,
-                        total=0,
-                        message=f"{number} entries",
-                    )
+                    self._report("PROCESSING", message=f"{number} entries")
+            self._stop_pipeline()
             if scanner.errors:
                 raise AppError(
                     "snapshot scan was incomplete: " + "; ".join(scanner.errors[:5])
                 )
-            self._report(
-                "SCANNING",
-                done=entry_count,
-                total=entry_count,
-                message=f"{entry_count} entries",
-            )
             if entry_count == 0:
                 self._update_task(task_id, phase="PROCESSING")
             self._flush_pending(candidate_index)
+            self._stages.finish("PACK")
+            self._report("PROCESSING", force=True)
             self._drain_uploads(candidate_index)
             if diff_deletions is not None:
                 for path in sorted(diff_deletions - seen_paths):
@@ -484,6 +566,13 @@ class BackupExecutor:
                     error_code=getattr(exc, "code", "BACKUP_FAILED"),
                     error_message=message[:2000],
                 )
+            self._stages.fail(message)
+            self._report(
+                "WAITING_RATE_LIMIT" if rate_limited else
+                "CANCELLED" if cancelled else "FAILED",
+                message=message,
+                force=True,
+            )
             self._stop_uploader()
             if not publish_started and not rate_limited:
                 self._delete_uploaded_objects()
@@ -496,8 +585,8 @@ class BackupExecutor:
                     self.zfs.cleanup_snapshot(snapshot, expected_guid=snapshot.guid)
             raise
         finally:
-            if self._upload_thread is not None and self._upload_thread.is_alive():
-                self._stop_uploader()
+            self._stop_pipeline()
+            self._stop_uploader()
             if candidate_db is not None:
                 with contextlib.suppress(Exception):
                     candidate_db.close()
@@ -506,19 +595,44 @@ class BackupExecutor:
                     candidate_path.unlink()
 
     # --------------------------------------------------------------- contents
-    def _content_for_entry(
-        self, index: IndexStore, item: Any, old: EntryVersion | None
-    ) -> str | None:
+    def _prepare_entry(self, item: Any) -> _PreparedContent | None:
+        """Fingerprint one file (runs in the hash worker thread)."""
         if item.entry_type != "FILE" or item.size == 0:
             return None
         data_path = item.data_path
         if data_path is None:
             raise IntegrityError(f"regular file has no data path: {item.path!r}")
         fingerprint = Fingerprinter().hash_file(os.fsdecode(data_path))
-        self._report(
-            "HASHING",
-            message=f"{item.path.decode('utf-8', 'backslashreplace')}",
+        if self.repo_key is None:
+            raise ValidationError(
+                "a repository key is required to encrypt new file contents"
+            )
+        with _file_source(data_path) as plaintext:
+            prepared = EncryptedFileSource.create(
+                plaintext,
+                self.repo_key,
+                chunk_size=min(
+                    self.settings.resources.buffer_bytes, 16 * 1024 * 1024
+                ),
+            )
+        return _PreparedContent(
+            fingerprint=fingerprint,
+            header=prepared.header_bytes,
+            cipher_size=prepared.size,
         )
+
+    def _content_for_prepared(
+        self,
+        index: IndexStore,
+        item: Any,
+        old: EntryVersion | None,
+        prepared: _PreparedContent | None,
+    ) -> str | None:
+        if item.entry_type != "FILE" or item.size == 0:
+            return None
+        if prepared is None:
+            raise IntegrityError(f"file was not prepared for upload: {item.path!r}")
+        fingerprint = prepared.fingerprint
         if old is not None and old.content_id and old.entry_type == "FILE":
             existing = index.get_content(old.content_id)
             old_objects = {
@@ -540,16 +654,9 @@ class BackupExecutor:
                 "a repository key is required to encrypt new file contents"
             )
         content_id = secrets.token_hex(16)
-        with _file_source(data_path) as plaintext:
-            prepared = EncryptedFileSource.create(
-                plaintext,
-                self.repo_key,
-                chunk_size=min(
-                    self.settings.resources.buffer_bytes, 16 * 1024 * 1024
-                ),
-            )
-        header_raw = prepared.header_bytes
-        cipher_size = prepared.size
+        header_raw = prepared.header
+        cipher_size = prepared.cipher_size
+        self._stages.start("PACK")
         can_pack = (
             self.pack_enabled
             and cipher_size <= self.small_file_max
@@ -588,6 +695,7 @@ class BackupExecutor:
                 )
             )
             self._pending_bytes += cipher_size
+            self._stage("PACK", add=cipher_size)
             return content_id
 
         # Any non-packed file seals the pending pack first to preserve the
@@ -602,6 +710,7 @@ class BackupExecutor:
             cipher_size=cipher_size,
             fingerprint=fingerprint,
         )
+        self._stage("PACK", add=cipher_size)
         return content_id
 
     def _upload_file_content(
@@ -653,7 +762,6 @@ class BackupExecutor:
             )
             segment_no += 1
             offset += length
-        self._report("UPLOADING", message=f"queued {path.decode('utf-8', 'backslashreplace')}")
 
     def _incremental_candidates(
         self, previous: SnapshotRecord, snapshot: Any, root: Path,
@@ -791,6 +899,124 @@ class BackupExecutor:
             pass
 
 
+    # ------------------------------------------------------------- pipeline
+    def _put_pipeline(self, target: queue.Queue[Any], item: Any) -> bool:
+        while not self._pipeline_stop.is_set():
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise OperationCancelled("backup cancelled")
+            try:
+                target.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _start_pipeline(self, scan_iterator: Any, *, scan_total: int = 0) -> None:
+        self._pipeline_stop.clear()
+        self._scan_queue = queue.Queue(maxsize=256)
+        self._prepared_queue = queue.Queue(maxsize=256)
+        self._stages.start("SCAN")
+        if scan_total:
+            self._stages.update("SCAN", total=scan_total)
+        self._scanner_thread = threading.Thread(
+            target=self._scan_worker,
+            args=(scan_iterator,),
+            name=f"nasb-scan-{self.repo_id[:8]}",
+            daemon=True,
+        )
+        self._hasher_thread = threading.Thread(
+            target=self._hash_worker,
+            name=f"nasb-hash-{self.repo_id[:8]}",
+            daemon=True,
+        )
+        self._scanner_thread.start()
+        self._hasher_thread.start()
+        self._report("PROCESSING", force=True)
+
+    def _scan_worker(self, scan_iterator: Any) -> None:
+        assert self._scan_queue is not None
+        try:
+            for item in scan_iterator:
+                if self._pipeline_stop.is_set():
+                    return
+                self._wait_if_paused()
+                if item.entry_type == "FILE":
+                    self._stages.update("HASH", add_total=item.size)
+                if not self._put_pipeline(self._scan_queue, item):
+                    return
+                self._stages.update("SCAN", add=1)
+                self._report("PROCESSING")
+            self._stages.finish("SCAN")
+            self._report("PROCESSING", force=True)
+            self._put_pipeline(self._scan_queue, None)
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
+            self._stages.fail(str(exc))
+            self._put_pipeline(self._scan_queue, exc)
+
+    def _hash_worker(self) -> None:
+        assert self._scan_queue is not None and self._prepared_queue is not None
+        self._stages.start("HASH")
+        try:
+            while True:
+                item = self._scan_queue.get()
+                try:
+                    if item is None:
+                        self._stages.finish("HASH")
+                        self._put_pipeline(self._prepared_queue, None)
+                        return
+                    if isinstance(item, BaseException):
+                        self._put_pipeline(self._prepared_queue, item)
+                        return
+                    self._wait_if_paused()
+                    prepared = self._prepare_entry(item)
+                    if not self._put_pipeline(self._prepared_queue, (item, prepared)):
+                        return
+                    if prepared is not None:
+                        self._stages.update("HASH", add=item.size)
+                        self._report("PROCESSING")
+                finally:
+                    self._scan_queue.task_done()
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
+            self._stages.fail(str(exc))
+            self._put_pipeline(self._prepared_queue, exc)
+
+    def _iter_prepared(self):
+        assert self._prepared_queue is not None
+        while True:
+            payload = self._prepared_queue.get()
+            try:
+                if payload is None:
+                    return
+                if isinstance(payload, BaseException):
+                    raise payload
+                yield payload
+            finally:
+                self._prepared_queue.task_done()
+
+    def _stop_pipeline(self) -> None:
+        self._pipeline_stop.set()
+        threads = [self._scanner_thread, self._hasher_thread]
+        for target in (self._scan_queue, self._prepared_queue):
+            if target is None:
+                continue
+            with contextlib.suppress(queue.Empty):
+                while True:
+                    target.get_nowait()
+                    target.task_done()
+        if self._scan_queue is not None:
+            with contextlib.suppress(queue.Full):
+                self._scan_queue.put_nowait(None)
+        if self._prepared_queue is not None:
+            with contextlib.suppress(queue.Full):
+                self._prepared_queue.put_nowait(None)
+        for thread in threads:
+            if thread is not None:
+                thread.join(timeout=15)
+        self._scanner_thread = None
+        self._hasher_thread = None
+        self._scan_queue = None
+        self._prepared_queue = None
+
     def _resolve_original_path(self, relative_path: bytes) -> bytes:
         if self.current_snapshot_root is None:
             raise IntegrityError("snapshot root is not set")
@@ -799,15 +1025,26 @@ class BackupExecutor:
     def _start_uploader(self) -> None:
         if self._upload_queue is not None:
             return
-        self._upload_queue = queue.Queue(
-            maxsize=max(1, int(self.settings.resources.upload_queue_max_items))
+        max_items = max(1, int(self.settings.resources.upload_queue_max_items))
+        workers = max(1, min(4, int(self.settings.cloud115.account_concurrency)))
+        initial = min(max_items, max(1, workers * 2))
+        self._upload_queue = AdaptiveUploadQueue(maxsize=initial)
+        self._upload_controller = UploadBufferController(
+            self._upload_queue,
+            min_items=1,
+            max_items=max_items,
         )
-        self._upload_thread = threading.Thread(
-            target=self._upload_worker,
-            name=f"nasb-upload-{self.repo_id[:8]}",
-            daemon=True,
-        )
-        self._upload_thread.start()
+        self._stages.start("UPLOAD")
+        self._upload_workers = [
+            threading.Thread(
+                target=self._upload_worker,
+                name=f"nasb-upload-{self.repo_id[:8]}-{index}",
+                daemon=True,
+            )
+            for index in range(workers)
+        ]
+        for thread in self._upload_workers:
+            thread.start()
 
     def _raise_upload_error(self) -> None:
         if self._upload_error is not None:
@@ -830,9 +1067,11 @@ class BackupExecutor:
         # written after the uploader has verified the object so the candidate
         # index never references an unverified object.
         index.upsert_file_contents(contents)
-        job = (block, object_id, segment_specs)
+        self._stages.update("UPLOAD", add_total=block.size)
+        job = (block, object_id, segment_specs, block.size, time.monotonic())
         # A full queue blocks the producer; this is the required backpressure.
         self._upload_queue.put(job)
+        self._report("PROCESSING")
 
     def _upload_worker(self) -> None:
         assert self._upload_queue is not None
@@ -845,9 +1084,27 @@ class BackupExecutor:
                     continue
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise OperationCancelled("backup cancelled")
-                block, object_id, segment_specs = job
+                block, object_id, segment_specs, size, enqueued_at = job
+                if self._upload_controller is not None:
+                    self._upload_controller.observe_wait(
+                        max(0.0, time.monotonic() - enqueued_at)
+                    )
+                state = {"done": 0}
+
+                def on_progress(done: int, total: int, _state: dict[str, int] = state) -> None:
+                    current = max(0, int(done))
+                    delta = current - _state["done"]
+                    if delta > 0:
+                        _state["done"] = current
+                    if delta > 0:
+                        self._stages.update("UPLOAD", add=delta)
+                        if self._upload_controller is not None:
+                            self._upload_controller.record_bytes(delta)
+                        self._report("PROCESSING")
+
                 size, sha1, prefix = source_identity(block)
-                folder_id = self.layout.object_folder(self.storage, object_id)
+                with self._layout_lock:
+                    folder_id = self.layout.object_folder(self.storage, object_id)
                 uploaded = self.storage.upload_source(
                     folder_id,
                     object_name(object_id),
@@ -855,14 +1112,35 @@ class BackupExecutor:
                     sha1=sha1,
                     prefix_sha1=prefix,
                     content_type="application/octet-stream",
-                    progress=self._upload_progress,
+                    progress=on_progress,
                 ).info
                 if not uploaded.matches(size=size, sha1=sha1):
                     raise IntegrityError("uploaded logical block identity mismatch")
-                self._uploaded_remote.append((uploaded.parent_id, uploaded.file_id))
-                self._upload_results.append(
-                    (object_id, uploaded, size, sha1, segment_specs)
-                )
+                remaining = max(0, size - state["done"])
+                if remaining:
+                    self._stages.update("UPLOAD", add=remaining)
+                    if self._upload_controller is not None:
+                        self._upload_controller.record_bytes(remaining)
+                if self._upload_controller is not None:
+                    self._upload_controller.record_block(size)
+                    previous = self._upload_queue.maxsize
+                    capacity, bps, avg_wait = self._upload_controller.maybe_adjust()
+                    if capacity != previous:
+                        logger.info(
+                            "adaptive upload buffer: %d -> %d items "
+                            "(egress %.2f MiB/s, avg wait %.2fs)",
+                            previous,
+                            capacity,
+                            bps / (1024 * 1024),
+                            avg_wait,
+                        )
+                with self._result_lock:
+                    self._uploaded_remote.append(
+                        (uploaded.parent_id, uploaded.file_id)
+                    )
+                    self._upload_results.append(
+                        (object_id, uploaded, size, sha1, segment_specs)
+                    )
             except BaseException as exc:  # noqa: BLE001 - surfaced to producer
                 if self._upload_error is None:
                     self._upload_error = exc
@@ -873,9 +1151,12 @@ class BackupExecutor:
         if self._upload_queue is None:
             return
         self._upload_queue.join()
-        self._upload_queue.put(None)
-        if self._upload_thread is not None:
-            self._upload_thread.join(timeout=60)
+        for _ in self._upload_workers:
+            self._upload_queue.put(None)
+        for thread in self._upload_workers:
+            thread.join(timeout=60)
+        self._stages.finish("UPLOAD")
+        self._report("PROCESSING", force=True)
         try:
             self._raise_upload_error()
             for object_id, uploaded, size, sha1, segment_specs in self._upload_results:
@@ -923,17 +1204,21 @@ class BackupExecutor:
         if self._upload_queue is None:
             self._close_sources()
             return
-        # Drop queued work, then let an in-flight upload finish before closing
-        # the plaintext sources it may still be reading.
+        # Drop queued work, then let in-flight uploads finish before closing the
+        # plaintext sources they may still be reading.
         with contextlib.suppress(Exception):
             while True:
                 self._upload_queue.get_nowait()
                 self._upload_queue.task_done()
         with contextlib.suppress(Exception):
-            self._upload_queue.put_nowait(None)
-        if self._upload_thread is not None:
-            self._upload_thread.join(timeout=60)
+            for _ in self._upload_workers:
+                self._upload_queue.put_nowait(None)
+        for thread in self._upload_workers:
+            thread.join(timeout=60)
         self._close_sources()
+        self._upload_workers = []
+        self._upload_queue = None
+        self._upload_controller = None
 
     def _close_sources(self) -> None:
         for source in self._open_sources:
@@ -960,9 +1245,6 @@ class BackupExecutor:
                 raise OperationCancelled("backup cancelled")
             self._report("PAUSED", message="backup paused")
             time.sleep(0.2)
-
-    def _upload_progress(self, done: int, total: int) -> None:
-        self._report("UPLOADING", done=done, total=total)
 
     # ------------------------------------------------------------- cleanup
     def _cleanup_old_snapshots(self, current_name: str) -> None:

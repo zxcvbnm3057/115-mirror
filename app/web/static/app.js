@@ -206,7 +206,6 @@
   const poll = document.querySelector("[data-running-poll]");
   const body = document.getElementById("running-body");
   if (poll && body) {
-    let timer = null;
     const statuses = JSON.parse(poll.dataset.jobStatuses || "{}");
     const kinds = JSON.parse(poll.dataset.jobKinds || "{}");
     const phases = { ...statuses, ...JSON.parse(poll.dataset.jobPhases || "{}") };
@@ -215,6 +214,8 @@
       timeZone, year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
     });
+    const stageOrder = ["SCAN", "HASH", "PACK", "UPLOAD"];
+    const stageLabels = { SCAN: "扫描", HASH: "Hash", PACK: "打包", UPLOAD: "上传" };
     const label = (code, labels) => Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : code;
     const esc = (value) =>
       String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -234,14 +235,32 @@
       if (total < 3600) return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
       return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分`;
     };
-    const rateCell = (job) => {
-      if (!job.rate_bps || job.rate_bps <= 0) return "—";
-      const direction = job.kind === "backup" ? "上传" : job.kind === "restore" ? "下载" : "速率";
-      let text = `${esc(direction)} ${esc(fmtBytes(job.rate_bps))}/s`;
-      if (job.eta_seconds !== null && job.eta_seconds !== undefined) {
-        text += `<br><span class="muted">剩余 ${esc(fmtEta(job.eta_seconds))}</span>`;
+    const stageCell = (job) => {
+      if (job.kind !== "backup" || !job.metrics || !job.metrics.stages) {
+        return progressCell(job);
       }
-      return text;
+      const stages = job.metrics.stages;
+      return `<div class="stage-list">` + stageOrder.map((key) => {
+        const stage = stages[key] || {};
+        const done = Number(stage.done || 0);
+        const total = Number(stage.total || 0);
+        const state = stage.state || "pending";
+        const pct = total > 0 ? Math.max(0, Math.min(100, Math.floor((done * 100) / total))) : 0;
+        let meta = "等待中";
+        if (stage.unit === "entries") {
+          meta = total > 0 ? `${done} / ${total} 项 · ${pct}%` : `${done} 项`;
+        } else if (total > 0 && done < total) meta = `${fmtBytes(done)} / ${fmtBytes(total)} · ${pct}%`;
+        else if (total > 0) meta = `${fmtBytes(done)}（完成）`;
+        else if (done > 0) meta = `${fmtBytes(done)}（进行中）`;
+        else if (state === "done") meta = "完成";
+        if (stage.rate_bps > 0 && state === "running" && stage.unit === "bytes") meta += ` · ${fmtBytes(stage.rate_bps)}/s`;
+        if (stage.message) meta += ` · ${esc(stage.message)}`;
+        return `<div class="stage-row stage-${esc(state)}">` +
+          `<span class="stage-name">${esc(stage.label || stageLabels[key] || key)}</span>` +
+          `<span class="stage-meta">${meta}</span>` +
+          `<progress class="stage-progress" max="100"${total > 0 ? ` value="${pct}"` : ""}></progress>` +
+          `</div>`;
+      }).join("") + `</div>`;
     };
     const progressCell = (job) => {
       if (!job.total) return job.done ? esc(fmtBytes(job.done)) : "—";
@@ -250,22 +269,48 @@
       return `<div class="progress-line">${esc(fmtBytes(job.done))} / ${esc(fmtBytes(job.total))} · ${pct}%</div>` +
         `<progress class="progress" max="${job.total}" value="${job.done}"></progress>`;
     };
+    const rateCell = (job) => {
+      const upload = job.kind === "backup" ? job.metrics?.stages?.UPLOAD : null;
+      const rate = upload && upload.rate_bps > 0 ? upload.rate_bps : job.rate_bps;
+      if (!rate || rate <= 0) return "—";
+      const direction = job.kind === "backup" ? "上传" : job.kind === "restore" ? "下载" : "速率";
+      let text = `${esc(direction)} ${esc(fmtBytes(rate))}/s`;
+      let eta = job.eta_seconds;
+      if (upload && upload.total > upload.done && upload.rate_bps > 0) {
+        eta = (upload.total - upload.done) / upload.rate_bps;
+      }
+      if (eta !== null && eta !== undefined) {
+        text += `<br><span class="muted">剩余 ${esc(fmtEta(eta))}</span>`;
+      }
+      return text;
+    };
     const render = (jobs) => {
       if (!jobs.length) {
-        body.innerHTML = '<tr><td colspan="9" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
+        body.innerHTML = '<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
         return;
       }
       body.innerHTML = jobs.map((job) => {
         const started = dateFormat.format(new Date(job.started_at * 1000));
         const status = esc(job.status).toLowerCase();
-        const progress = progressCell(job);
         return `<tr><td><code class="tiny">${esc(job.job_id)}</code></td><td>${esc(job.repo_id)}</td>` +
-          `<td>${esc(label(job.kind, kinds))}</td><td>${esc(label(job.phase, phases))}</td>` +
+          `<td>${esc(label(job.kind, kinds))}</td>` +
           `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span></td>` +
-          `<td>${progress}</td><td class="small">${rateCell(job)}</td>` +
+          `<td>${stageCell(job)}</td><td class="small">${rateCell(job)}</td>` +
           `<td class="small">${esc(job.error || job.message)}</td>` +
           `<td class="small">${esc(started)}</td></tr>`;
       }).join("");
+    };
+
+    const connection = document.getElementById("running-connection");
+    let socket = null;
+    let reconnectTimer = null;
+    let pollTimer = null;
+    let failures = 0;
+    let closing = false;
+    const setConnection = (text, kind) => {
+      if (!connection) return;
+      connection.textContent = text;
+      connection.className = `conn-state ${kind || ""}`.trim();
     };
     const refresh = async () => {
       try {
@@ -275,11 +320,61 @@
           render(payload.jobs || []);
         }
       } catch (error) {
-        /* transient; retry on next interval */
+        /* retry on next interval */
       }
-      timer = window.setTimeout(refresh, 2000);
     };
-    timer = window.setTimeout(refresh, 2000);
-    window.addEventListener("beforeunload", () => window.clearTimeout(timer));
+    const startPolling = () => {
+      if (pollTimer !== null) return;
+      void refresh();
+      pollTimer = window.setInterval(refresh, 1000);
+    };
+    const stopPolling = () => {
+      if (pollTimer === null) return;
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    };
+    const connect = () => {
+      if (closing) return;
+      const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const url = `${scheme}//${window.location.host}${poll.dataset.wsUrl || "/ws/running"}`;
+      try {
+        socket = new WebSocket(url);
+      } catch (error) {
+        failures += 1;
+        startPolling();
+        return;
+      }
+      socket.addEventListener("open", () => {
+        failures = 0;
+        stopPolling();
+        setConnection("实时连接已建立", "ok");
+      });
+      socket.addEventListener("message", (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          render(payload.jobs || []);
+        } catch (error) {
+          /* ignore malformed frame; next frame replaces it */
+        }
+      });
+      socket.addEventListener("error", () => {
+        if (socket) socket.close();
+      });
+      socket.addEventListener("close", () => {
+        if (closing) return;
+        failures += 1;
+        setConnection("实时连接中断，正在重连（已切换轮询）", "warn");
+        startPolling();
+        const delay = Math.min(5000, 500 * failures);
+        reconnectTimer = window.setTimeout(connect, delay);
+      });
+    };
+    connect();
+    window.addEventListener("beforeunload", () => {
+      closing = true;
+      stopPolling();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (socket) socket.close();
+    });
   }
 })();

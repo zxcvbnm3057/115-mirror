@@ -611,3 +611,11 @@ def test_monitor_api_bearer_token_and_readonly_payload(tmp_path):
             "/api/monitor",
             headers={"Authorization": "Bearer test-monitor-token"},
         ).status_code == 405
+
+
+def test_running_websocket_streams_progress(web):
+    client = web["client"]
+    with client.websocket_connect("/ws/running") as websocket:
+        payload = websocket.receive_json()
+    assert "jobs" in payload
+    assert "sent_at" in payload

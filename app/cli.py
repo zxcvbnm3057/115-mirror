@@ -747,7 +747,14 @@ def _cmd_backup(args: argparse.Namespace, settings: Settings) -> int:
             root_id=record.remote_root_id,
         )
 
-        def progress(phase: str, done: int, total: int, message: str) -> None:
+        def progress(
+            phase: str,
+            done: int,
+            total: int,
+            message: str,
+            *,
+            metrics: dict | None = None,
+        ) -> None:
             print(f"[{phase}] {done}/{total} {message}", flush=True)
 
         outcome = BackupExecutor(

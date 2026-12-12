@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import inspect
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -245,7 +248,8 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; style-src 'self'; script-src 'self'; "
-            "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'",
+            "img-src 'self' data:; connect-src 'self' ws: wss:; "
+            "object-src 'none'; frame-ancestors 'none'",
         )
         if path.startswith("/api/") or path.startswith("/static/"):
             response.headers.setdefault("Cache-Control", "no-store")
@@ -269,6 +273,40 @@ def create_app(
             f"{target}{separator}err={_quote(message)}",
             status_code=303,
         )
+
+    @app.websocket("/ws/running")
+    async def ws_running(websocket: WebSocket):
+        current = context.effective_settings()
+        auth.configure(
+            session_ttl_seconds=current.web.session_ttl_seconds,
+            max_login_attempts=current.web.login_max_attempts,
+            login_window_seconds=current.web.login_window_seconds,
+            lockout_seconds=current.web.lockout_seconds,
+        )
+        cookie_name = current.web.session_cookie or SESSION_COOKIE_DEFAULT
+        token = websocket.cookies.get(cookie_name, "")
+        session = auth.get_session(token) if token else None
+        if session is None or not auth.has_admin():
+            await websocket.close(code=4401)
+            return
+        origin = websocket.headers.get("origin", "")
+        if origin:
+            parsed = urlparse(origin)
+            if parsed.netloc and parsed.netloc != websocket.headers.get("host", ""):
+                await websocket.close(code=4403)
+                return
+        await websocket.accept()
+        try:
+            while True:
+                await websocket.send_json(
+                    {
+                        "jobs": [item.to_dict() for item in context.progress.list()],
+                        "sent_at": time.time(),
+                    }
+                )
+                await asyncio.sleep(0.25)
+        except (WebSocketDisconnect, RuntimeError):
+            return
 
     app.include_router(build_router())
     return app
