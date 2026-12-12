@@ -1,3 +1,11 @@
+{% macro bytesize(n) -%}
+{%- if n is none -%}-
+{%- elif n < 1024 -%}{{ n }} B
+{%- elif n < 1048576 -%}{{ "%.1f"|format(n / 1024) }} KiB
+{%- elif n < 1073741824 -%}{{ "%.1f"|format(n / 1048576) }} MiB
+{%- else -%}{{ "%.1f"|format(n / 1073741824) }} GiB
+{%- endif -%}
+{%- endmacro %}
 {% set statuses = {
   'ACTIVE': '已启用', 'DISABLED': '已禁用', 'RETIRED': '已退役',
   'QUEUED': '排队中', 'RUNNING': '运行中', 'COMPLETED': '已完成',
@@ -19,6 +27,8 @@
 } %}
 {% set phases = {
   'STARTING': '正在启动', 'PLANNING': '准备任务', 'PINNING': '创建并锁定源快照',
+  'HASHING': '计算文件哈希', 'PUBLISHING': '发布索引',
+  'WAITING_RATE_LIMIT': '等待 115 限流解除',
   'SCANNING': '扫描文件', 'PROCESSING': '处理文件', 'UPLOADING': '上传对象',
   'COMPACTING': '合并恢复点', 'VERIFYING': '正在校验', 'PREPARING_INDEX': '准备索引',
   'BACKING_UP_DB': '备份索引数据库', 'COMMITTING': '提交索引', 'RECONCILING': '核对提交',

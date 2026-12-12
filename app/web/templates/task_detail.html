@@ -35,9 +35,22 @@
         <button class="danger" type="submit">退役任务</button>
       </form>
       {% endif %}
+      {% if record.status == 'RETIRED' %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/delete" class="inline" data-confirm="彻底删除会删除 115 远端仓库、本地索引和该任务的所有本地快照，且不可恢复。确定继续？">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="confirm" value="yes">
+        <button class="danger" type="submit">彻底删除任务</button>
+      </form>
+      {% endif %}
       <form method="post" action="/tasks/{{ record.repo_id }}/repair" class="inline" data-confirm="从当前已提交目录索引的 SQLite 副本修复本地索引并原子切换？">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">从远端副本修复本地索引</button>
       </form>
+      {% if job and job.kind == 'backup' %}
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停备份</button></form>
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="resume"><button class="button" type="submit">继续备份</button></form>
+      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline" data-confirm="取消会停止当前备份；未提交的本地索引会回滚，远端未提交对象可能残留。确定继续？">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="cancel"><button class="danger" type="submit">取消备份</button>
+      </form>
+      {% endif %}
     </div>
     <details class="form-help">
       <summary><span aria-hidden="true">ⓘ</span> 禁用任务与退役任务有什么区别？</summary>
@@ -66,7 +79,7 @@
           <p class="field-help" id="edit-task-hash-help">填写 0 表示每次备份都做全量扫描和校验。</p>
         </div>
       </div>
-      <label>备份并发数<input type="number" min="1" name="concurrency" value="{{ record.concurrency }}"></label>
+      <p class="muted small">备份并发由 115 账号级设置控制：<strong>{{ request.state.settings.cloud115.account_concurrency }}</strong>（设置 → 115 应用配置）。</p>
       <h3>文件分块与合包</h3>
       <div class="grid2">
         <label class="check"><input type="checkbox" name="split_enabled" value="yes"> 启用大文件分块</label>
@@ -75,6 +88,10 @@
       <div class="grid2">
         <label>逻辑块大小上限（字节，0 表示不修改）<input type="number" min="0" name="logical_block_max_bytes" value="0"></label>
         <label>合包的小文件大小上限（密文字节，0 表示不修改）<input type="number" min="0" name="small_file_max_bytes" value="0"></label>
+      </div>
+      <div class="form-field">
+        <label>块/包大小浮动比例（0.2 = 80%–120%）<input type="number" min="0" max="0.95" step="0.05" name="block_size_jitter_ratio" value="{{ '%.2f'|format(block_jitter) }}"></label>
+        <p class="field-help">0 表示固定大小；0.2 表示在基准大小的 80%–120% 之间均匀随机。</p>
       </div>
       <label class="check"><input type="checkbox" name="confirm" value="yes"> 确认调低远端恢复点上限并安排合并</label>
       <button class="primary" type="submit">保存任务设置</button>

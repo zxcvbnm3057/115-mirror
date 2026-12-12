@@ -1,6 +1,18 @@
 (() => {
   "use strict";
 
+  const themeToggle = document.getElementById("theme-toggle");
+  if (themeToggle) {
+    const current = () => document.documentElement.dataset.theme || "dark";
+    themeToggle.textContent = current() === "light" ? "☀️" : "🌙";
+    themeToggle.addEventListener("click", () => {
+      const next = current() === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("nasb-theme", next);
+      themeToggle.textContent = next === "light" ? "☀️" : "🌙";
+    });
+  }
+
   document.querySelectorAll("form[data-confirm]").forEach((form) => {
     form.addEventListener("submit", (event) => {
       const message = form.getAttribute("data-confirm") || "确认继续？";
@@ -25,20 +37,39 @@
     const statuses = JSON.parse(poll.dataset.jobStatuses || "{}");
     const kinds = JSON.parse(poll.dataset.jobKinds || "{}");
     const phases = { ...statuses, ...JSON.parse(poll.dataset.jobPhases || "{}") };
+    const timeZone = poll.dataset.timezone || "Asia/Shanghai";
+    const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
     const label = (code, labels) => Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : code;
     const esc = (value) =>
       String(value ?? "").replace(/[&<>"']/g, (ch) => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
       }[ch]));
+    const fmtBytes = (n) => {
+      if (n === null || n === undefined) return "-";
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`;
+      if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MiB`;
+      return `${(n / 1073741824).toFixed(1)} GiB`;
+    };
+    const progressCell = (job) => {
+      if (!job.total) return job.done ? esc(fmtBytes(job.done)) : "—";
+      if (job.total <= 1048576) return `${esc(job.done)} / ${esc(job.total)}`;
+      const pct = Math.max(0, Math.min(100, Math.floor((job.done * 100) / job.total)));
+      return `<div class="progress-line">${esc(fmtBytes(job.done))} / ${esc(fmtBytes(job.total))} · ${pct}%</div>` +
+        `<progress class="progress" max="${job.total}" value="${job.done}"></progress>`;
+    };
     const render = (jobs) => {
       if (!jobs.length) {
         body.innerHTML = '<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
         return;
       }
       body.innerHTML = jobs.map((job) => {
-        const started = new Date(job.started_at * 1000).toLocaleString();
+        const started = dateFormat.format(new Date(job.started_at * 1000));
         const status = esc(job.status).toLowerCase();
-        const progress = job.total ? `${job.done} / ${job.total}` : String(job.done);
+        const progress = progressCell(job);
         return `<tr><td><code class="tiny">${esc(job.job_id)}</code></td><td>${esc(job.repo_id)}</td>` +
           `<td>${esc(label(job.kind, kinds))}</td><td>${esc(label(job.phase, phases))}</td>` +
           `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span></td>` +

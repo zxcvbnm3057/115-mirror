@@ -28,8 +28,8 @@
   </div>
   <div class="grid2">
     <div class="form-field">
-      <label>115 仓库文件夹 ID（必填）<input name="remote_root_id" value="{{ form.remote_root_id or '' }}" placeholder="数字文件夹 ID" aria-describedby="new-task-remote-help" required></label>
-      <p class="field-help" id="new-task-remote-help">填写此仓库专用文件夹的 ID，不是文件夹名称或分享链接。</p>
+      <label>115 仓库文件夹 ID（可选）<input name="remote_root_id" value="{{ form.remote_root_id or '' }}" placeholder="留空自动创建" aria-describedby="new-task-remote-help"></label>
+      <p class="field-help" id="new-task-remote-help">留空时会在 115 根目录自动创建“任务名-随机ID”文件夹；也可以填写已有专用文件夹 ID。</p>
     </div>
     <div class="form-field">
       <label>远端恢复点上限（个）<input name="max_remote_snapshots" type="number" min="1" value="{{ form.max_remote_snapshots or '' }}" aria-describedby="new-task-retention-help"></label>
@@ -51,7 +51,7 @@
       <label>全量哈希校验周期（天）<input name="full_hash_interval_days" type="number" min="0" value="{{ form.full_hash_interval_days if form.full_hash_interval_days is defined else 30 }}" aria-describedby="new-task-hash-help"></label>
       <p class="field-help" id="new-task-hash-help">填写 0 表示每次备份都做全量扫描和校验。</p>
     </div>
-    <label>备份并发数<input name="concurrency" type="number" min="1" value="{{ form.concurrency if form.concurrency is defined else 1 }}"></label>
+    <div class="form-field"><span class="muted small">备份并发由 115 账号级设置控制（当前 {{ defaults.cloud115.account_concurrency }}），不再按 dataset 单独设置。</span></div>
   </div>
   <h3>文件分块与合包</h3>
   <div class="grid2">

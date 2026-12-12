@@ -253,3 +253,18 @@ class RepositoryRegistry:
 
     def retire(self, repo_id: str) -> RepositoryRecord:
         return self.set_status(repo_id, "RETIRED", last_status="RETIRED")
+
+    def delete(self, repo_id: str) -> None:
+        """Remove a RETIRED repository record after its data was deleted."""
+        with self._lock, FileLock(self._lock_path, timeout=15):
+            payload = self._load()
+            for index, item in enumerate(payload["repositories"]):
+                if item.get("repo_id") != repo_id:
+                    continue
+                record = RepositoryRecord.from_dict(item)
+                if record.status != "RETIRED":
+                    raise ValidationError("only a retired task can be deleted")
+                payload["repositories"].pop(index)
+                self._write(payload)
+                return
+        raise NotFoundError(f"repository {repo_id} not found")

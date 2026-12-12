@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource
+from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource, jittered_size
 from app.backup.scanner import ScanReport, SnapshotScanner
 from app.config import Settings
 from app.crypto.file import (
@@ -44,7 +44,10 @@ from app.database.index import (
 from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
 from app.database.schema import TaskStatus
-from app.errors import AppError, BlockedError, IntegrityError, RateLimitedError, ValidationError
+from app.errors import (
+    AppError, BlockedError, IntegrityError, OperationCancelled,
+    RateLimitedError, ValidationError,
+)
 from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
@@ -152,8 +155,17 @@ class BackupExecutor:
         )
         if self.logical_block_max <= BLOCK_HEADER_SIZE:
             raise ValidationError("logical_block_max_bytes is too small")
+        self.block_jitter = float(
+            ledger.get_config(
+                "block_size_jitter_ratio",
+                settings.resources.block_size_jitter_ratio,
+            )
+        )
+        if not 0.0 <= self.block_jitter < 1.0:
+            raise ValidationError("block_size_jitter_ratio must be in [0, 1)")
         self._pending: list[_PendingMember] = []
         self._pending_bytes = 0
+        self._pending_target = 0
         self._faulted_objects: set[str] = set()
         self._upload_queue: queue.Queue[Any] | None = None
         self._upload_thread: threading.Thread | None = None
@@ -292,7 +304,7 @@ class BackupExecutor:
             for number, item in enumerate(scan_iterator, start=1):
                 self._wait_if_paused()
                 if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise AppError("backup cancelled")
+                    raise OperationCancelled("backup cancelled")
                 entry_count = number
                 self.files += 1 if item.entry_type == "FILE" else 0
                 seen_paths.add(item.path)
@@ -367,7 +379,7 @@ class BackupExecutor:
             candidate_index.refresh_files()
             self._wait_if_paused()
             if self.cancel_event is not None and self.cancel_event.is_set():
-                raise AppError("backup cancelled")
+                raise OperationCancelled("backup cancelled")
             self._update_task(task_id, phase="PUBLISHING")
             self._report("PUBLISHING", message="uploading manifests/catalog")
 
@@ -446,11 +458,20 @@ class BackupExecutor:
         except BaseException as exc:
             message = exc.message if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
             rate_limited = isinstance(exc, RateLimitedError)
+            cancelled = isinstance(exc, OperationCancelled) or (
+                getattr(exc, "code", "") == "CANCELLED"
+            )
             with contextlib.suppress(Exception):
                 self._update_task(
                     task_id,
-                    phase="WAITING_RATE_LIMIT" if rate_limited else "FAILED",
-                    status=TaskStatus.BLOCKED if rate_limited else TaskStatus.FAILED,
+                    phase=(
+                        "WAITING_RATE_LIMIT" if rate_limited
+                        else "CANCELLED" if cancelled else "FAILED"
+                    ),
+                    status=(
+                        TaskStatus.BLOCKED if rate_limited
+                        else TaskStatus.CANCELLED if cancelled else TaskStatus.FAILED
+                    ),
                     finished_at_ns=utc_now_ns(),
                     error_code=getattr(exc, "code", "BACKUP_FAILED"),
                     error_message=message[:2000],
@@ -527,12 +548,26 @@ class BackupExecutor:
             and BLOCK_HEADER_SIZE + cipher_size <= self.logical_block_max
         )
         if can_pack:
-            if (
-                self._pending
-                and BLOCK_HEADER_SIZE + self._pending_bytes + cipher_size
-                > self.logical_block_max
+            if not self._pending:
+                self._pending_target = max(
+                    BLOCK_HEADER_SIZE + cipher_size,
+                    BLOCK_HEADER_SIZE + jittered_size(
+                        self.logical_block_max - BLOCK_HEADER_SIZE,
+                        self.block_jitter,
+                    ),
+                )
+            elif (
+                BLOCK_HEADER_SIZE + self._pending_bytes + cipher_size
+                > self._pending_target
             ):
                 self._flush_pending(index)
+                self._pending_target = max(
+                    BLOCK_HEADER_SIZE + cipher_size,
+                    BLOCK_HEADER_SIZE + jittered_size(
+                        self.logical_block_max - BLOCK_HEADER_SIZE,
+                        self.block_jitter,
+                    ),
+                )
             self._pending.append(
                 _PendingMember(
                     content_id=content_id,
@@ -596,9 +631,11 @@ class BackupExecutor:
             return
         segment_no = 0
         offset = 0
+        nominal = self.logical_block_max - BLOCK_HEADER_SIZE
         while offset < source.size:
             length = min(
-                source.size - offset, self.logical_block_max - BLOCK_HEADER_SIZE
+                source.size - offset,
+                jittered_size(nominal, self.block_jitter),
             )
             self._enqueue_block(
                 index,
@@ -704,6 +741,7 @@ class BackupExecutor:
         members: list[_PendingMember] = list(self._pending)
         self._pending.clear()
         self._pending_bytes = 0
+        self._pending_target = 0
         sources = []
         block_members = []
         contents = []
@@ -798,7 +836,7 @@ class BackupExecutor:
                 if self._upload_error is not None:
                     continue
                 if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise AppError("backup cancelled")
+                    raise OperationCancelled("backup cancelled")
                 block, object_id, segment_specs = job
                 size, sha1, prefix = source_identity(block)
                 folder_id = self.layout.object_folder(self.storage, object_id)
@@ -896,14 +934,22 @@ class BackupExecutor:
         self._open_sources.clear()
 
     def _delete_uploaded_objects(self) -> None:
+        # Batch by parent: one delete call per parent instead of one per object.
+        # A failed backup can have hundreds of part/object uploads; issuing a
+        # request per object trips the account rate limiter and starves the
+        # next backup for minutes.
+        grouped: dict[str, list[str]] = {}
         for parent_id, file_id in self._uploaded_remote:
-            with contextlib.suppress(Exception):
-                self.storage.delete_files(parent_id, [file_id])
+            grouped.setdefault(parent_id, []).append(file_id)
+        for parent_id, file_ids in grouped.items():
+            for start in range(0, len(file_ids), 50):
+                with contextlib.suppress(Exception):
+                    self.storage.delete_files(parent_id, file_ids[start:start + 50])
 
     def _wait_if_paused(self) -> None:
         while self.pause_event is not None and self.pause_event.is_set():
             if self.cancel_event is not None and self.cancel_event.is_set():
-                raise AppError("backup cancelled")
+                raise OperationCancelled("backup cancelled")
             self._report("PAUSED", message="backup paused")
             time.sleep(0.2)
 

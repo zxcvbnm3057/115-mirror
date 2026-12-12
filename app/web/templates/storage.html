@@ -2,42 +2,46 @@
 {% import "ui_labels.html" as ui %}
 {% block title %}存储 · NAS 115 Backup{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>存储</h1><p class="muted">查看 115 账号容量、本地磁盘剩余空间，以及各仓库的存储和清理情况。</p></div></div>
+<div class="page-head"><div><h1>存储</h1><p class="muted">115 账号容量、本地磁盘与各仓库占用。项目多时按页查看。</p></div></div>
 <section class="panel">
-<h2>账号容量与磁盘空间</h2>
-<div class="stat-grid">
-  <div class="stat"><span>115 总空间</span><strong>{{ quota.total_bytes | sizeformat if quota else '-' }}</strong></div>
-  <div class="stat"><span>115 已用</span><strong>{{ quota.used_bytes | sizeformat if quota else '-' }}</strong></div>
-  <div class="stat"><span>115 剩余</span><strong>{{ quota.remain_bytes | sizeformat if quota else '-' }}</strong></div>
-  <div class="stat"><span>本地磁盘剩余</span><strong>{{ disk.free | sizeformat if disk else '-' }}</strong></div>
-</div>
-{% include 'quota_status.html' %}
+  <h2>账号容量与磁盘空间</h2>
+  <div class="stat-grid stats-4">
+    <div class="stat"><span>115 总空间</span><strong>{{ quota.total_bytes | sizeformat if quota else '-' }}</strong></div>
+    <div class="stat"><span>115 已用</span><strong>{{ quota.used_bytes | sizeformat if quota else '-' }}</strong></div>
+    <div class="stat"><span>115 剩余</span><strong>{{ quota.remain_bytes | sizeformat if quota else '-' }}</strong></div>
+    <div class="stat"><span>本地磁盘剩余</span><strong>{{ disk.free | sizeformat if disk else '-' }}</strong></div>
+  </div>
+  {% include 'quota_status.html' %}
 </section>
-{% for row in rows %}
 <section class="panel">
-  <h2>{{ row.record.name }} {{ ui.status(row.record.status) }}</h2>
-  {% if row.error %}<div class="flash err">{{ row.error }}</div>{% else %}
-  <div class="summary-row">
-    <span>对象数 {{ row.stats.object_count }}</span>
-    <span>加密数据 {{ row.stats.object_bytes | sizeformat }}</span>
-    <span>逻辑快照 {{ row.stats.snapshot_count }}</span>
-    <span>路径 {{ row.stats.path_count }}</span>
-    {% if row.catalog %}<span>本地已提交记录：远端索引第 {{ row.catalog.generation }} 代 · 恢复点 {{ row.catalog.recovery_points }}{% if row.catalog.sqlite_backup_size is defined %} · SQLite 副本 {{ row.catalog.sqlite_backup_size | sizeformat }}{% endif %}</span>{% endif %}
-    <span>待清理对象（GC） {{ row.gc | length }}</span>
+  <div class="panel-head"><h2>备份仓库</h2><span class="muted small">共 {{ total }} 个 · 第 {{ page }} / {{ pages }} 页</span></div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>任务</th><th>Dataset</th><th>状态</th><th>快照</th><th>对象</th><th>加密数据</th><th>GC</th><th>操作</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <td>{{ row.record.name }}<br><small class="muted">{{ row.record.repo_id }}</small></td>
+        <td><code>{{ row.record.dataset }}</code></td>
+        <td>{{ ui.status(row.record.status) }}</td>
+        <td>{{ row.stats.snapshot_count if row.stats else '-' }}</td>
+        <td>{{ row.stats.object_count if row.stats else '-' }}</td>
+        <td>{{ row.stats.object_bytes | sizeformat if row.stats else '-' }}</td>
+        <td>{{ row.gc_count }}</td>
+        <td class="actions-cell">
+          <a class="button tiny" href="/snapshots?repo={{ row.record.repo_id }}">快照</a>
+          <a class="button tiny" href="/restore?repo={{ row.record.repo_id }}">恢复</a>
+          <form method="post" action="/snapshots/{{ row.record.repo_id }}/verify" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button tiny" type="submit">校验</button></form>
+        </td>
+      </tr>
+      {% if row.error %}<tr><td colspan="8" class="error-text small">{{ row.error }}</td></tr>{% endif %}
+    {% else %}<tr><td colspan="8" class="muted">尚无备份仓库。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  <div class="pager">
+    {% if page > 1 %}<a class="button" href="/storage?page={{ page - 1 }}">← 上一页</a>{% endif %}
+    <span class="muted">第 {{ page }} / {{ pages }} 页</span>
+    {% if page < pages %}<a class="button" href="/storage?page={{ page + 1 }}">下一页 →</a>{% endif %}
   </div>
-  {% if row.catalog_error %}<p class="error-text small">{{ row.catalog_error }}</p>{% endif %}
-  <div class="table-wrap"><table class="tiny-table"><thead><tr><th>对象</th><th>类型</th><th>大小</th><th>密文 SHA1</th><th>远端文件 ID</th></tr></thead><tbody>
-    {% for o in row.objects %}<tr><td><code class="tiny">{{ o.object_id }}</code></td><td>{{ o.object_kind }}</td><td>{{ o.ciphertext_size | sizeformat }}</td><td><code class="tiny">{{ o.ciphertext_sha1[:16] }}…</code></td><td>{{ o.remote_file_id or '-' }}</td></tr>
-    {% else %}<tr><td colspan="5" class="muted">此仓库还没有加密对象。首次备份提交后会在这里显示。</td></tr>{% endfor %}
-  </tbody></table></div>
-  <div class="button-row">
-    <form method="post" action="/snapshots/{{ row.record.repo_id }}/verify" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button" type="submit">校验远端</button></form>
-    <a class="button" href="/snapshots?repo={{ row.record.repo_id }}">快照管理</a>
-  </div>
-  <p class="muted small">不同文件不会去重；文件重命名后会重新上传，因此远端占用可能高于源数据大小。</p>
-  {% endif %}
+  <p class="muted small">不同文件不会去重；重命名后会重新上传，远端占用可能高于源数据大小。对象级明细在“快照”和“恢复”页。</p>
 </section>
-{% else %}
-<section class="panel"><h2>备份仓库占用</h2><p class="muted">尚无备份仓库。<a href="/tasks/new">创建备份任务</a>后即可查看仓库占用。</p></section>
-{% endfor %}
 {% endblock %}

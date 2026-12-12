@@ -63,6 +63,11 @@ class RuntimeStore:
             cloud = replace(cloud, app_secret=str(cloud_raw["app_secret"]))
         if cloud_raw.get("redirect_uri"):
             cloud = replace(cloud, redirect_uri=str(cloud_raw["redirect_uri"]))
+        if "account_concurrency" in cloud_raw:
+            cloud = replace(
+                cloud,
+                account_concurrency=max(1, int(cloud_raw["account_concurrency"])),
+            )
         retention = settings.retention
         if "max_remote_snapshots" in retention_raw:
             value = retention_raw["max_remote_snapshots"]
@@ -144,6 +149,9 @@ class RuntimeStore:
             "secure_cookies",
             "trust_proxy_headers",
             "max_request_bytes",
+            "monitor_token",
+            "monitor_cors_origin",
+            "display_timezone",
         ):
             if key not in web_raw:
                 continue
@@ -177,6 +185,7 @@ class RuntimeStore:
         app_id: str,
         app_secret: str | None,
         redirect_uri: str,
+        account_concurrency: int | None = None,
     ) -> None:
         if not app_id.strip():
             raise ValidationError("115 app_id is required")
@@ -186,6 +195,10 @@ class RuntimeStore:
         }
         if app_secret is not None and app_secret.strip():
             values["app_secret"] = app_secret.strip()
+        if account_concurrency is not None:
+            if int(account_concurrency) < 1:
+                raise ValidationError("account_concurrency must be positive")
+            values["account_concurrency"] = int(account_concurrency)
         self._patch("115", values)
 
     def save_retention(
@@ -298,6 +311,9 @@ class RuntimeStore:
             "secure_cookies",
             "trust_proxy_headers",
             "max_request_bytes",
+            "monitor_token",
+            "monitor_cors_origin",
+            "display_timezone",
         }
         unknown = set(values) - allowed
         if unknown:
@@ -307,6 +323,11 @@ class RuntimeStore:
             values["session_cookie"] = cookie
         else:
             values.pop("session_cookie", None)
+        token = str(values.get("monitor_token", "") or "").strip()
+        if token:
+            values["monitor_token"] = token
+        else:
+            values.pop("monitor_token", None)
         for key in (
             "session_ttl_seconds",
             "login_max_attempts",
@@ -419,6 +440,7 @@ class RuntimeStore:
                 "app_id": cloud.get("app_id", ""),
                 "app_secret_configured": bool(cloud.get("app_secret")),
                 "redirect_uri": cloud.get("redirect_uri", ""),
+                "account_concurrency": cloud.get("account_concurrency", 2),
             },
             "retention": raw.get("retention", {}),
             "web": {
@@ -446,6 +468,17 @@ class RuntimeStore:
                 "max_request_bytes": raw.get("web", {}).get("max_request_bytes", 2097152)
                 if isinstance(raw.get("web"), dict)
                 else 2097152,
+                "monitor_token_configured": bool(
+                    raw.get("web", {}).get("monitor_token")
+                    if isinstance(raw.get("web"), dict)
+                    else False
+                ),
+                "monitor_cors_origin": raw.get("web", {}).get("monitor_cors_origin", "*")
+                if isinstance(raw.get("web"), dict)
+                else "*",
+                "display_timezone": raw.get("web", {}).get("display_timezone", "Asia/Shanghai")
+                if isinstance(raw.get("web"), dict)
+                else "Asia/Shanghai",
             },
             "alerts": {
                 "webhook_url": alerts.get("webhook_url", ""),

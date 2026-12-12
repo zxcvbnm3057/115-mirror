@@ -475,3 +475,41 @@ def test_dataset_key_settings_do_not_disclose_key(web):
     page = client.get("/settings")
     assert "tank/keys" in page.text and key not in page.text
     assert key not in (web["app"].state.context.settings.paths.log_dir / "audit.jsonl").read_text()
+
+
+def test_monitor_api_bearer_token_and_readonly_payload(tmp_path):
+    base = settings_for(tmp_path)
+    settings = replace(
+        base,
+        web=replace(
+            base.web,
+            monitor_token="test-monitor-token",
+            monitor_cors_origin="*",
+        ),
+    )
+    app = create_app(settings=settings, storage_override=InMemoryObjectStorage())
+    with TestClient(app) as client:
+        assert client.get("/api/monitor").status_code == 401
+        assert client.get(
+            "/api/monitor", headers={"Authorization": "Bearer wrong"}
+        ).status_code == 401
+        response = client.get(
+            "/api/monitor",
+            headers={"Authorization": "Bearer test-monitor-token"},
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == "*"
+        payload = response.json()
+        assert {"generated_at", "jobs", "tasks", "cloud_115", "alerts"} <= set(payload)
+        assert isinstance(payload["jobs"], list)
+        assert isinstance(payload["tasks"], list)
+        assert "quota" in payload["cloud_115"]
+        preflight = client.options(
+            "/api/monitor", headers={"Origin": "https://monitor.example"}
+        )
+        assert preflight.status_code == 204
+        assert preflight.headers["access-control-allow-methods"] == "GET, OPTIONS"
+        assert client.post(
+            "/api/monitor",
+            headers={"Authorization": "Bearer test-monitor-token"},
+        ).status_code == 405

@@ -463,3 +463,70 @@ def test_folder_create_rejection_does_not_trigger_reconciliation(tmp_path):
     ):
         api.ensure_folder("0", "fake-folder")
     assert calls == ["/open/ufile/files", "/open/folder/add"]
+
+
+def test_folder_duplicate_name_reconciles_existing_folder(tmp_path):
+    cloud = settings_for(
+        tmp_path, upload_visibility_attempts=1, upload_visibility_delay_seconds=0.0
+    ).cloud115
+    _seed_token(cloud)
+    calls = []
+
+    def handler(request):
+        path = request.url.path
+        calls.append(path)
+        if path == "/open/ufile/files":
+            listings = calls.count("/open/ufile/files")
+            if listings == 1:
+                return httpx.Response(200, json={"state": True, "data": [], "count": 0})
+            return httpx.Response(
+                200,
+                json={
+                    "state": True,
+                    "count": 1,
+                    "data": [{"fid": "999", "fn": "fake-folder", "fc": "0", "pid": "0"}],
+                },
+            )
+        if path == "/open/folder/add":
+            return httpx.Response(
+                200,
+                json={"state": False, "code": 20003, "message": "很抱歉，该目录名称已存在。"},
+            )
+        if path == "/open/folder/get_info":
+            return httpx.Response(
+                200,
+                json={
+                    "state": True,
+                    "data": {
+                        "file_id": "999",
+                        "file_name": "fake-folder",
+                        "file_category": "0",
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        Open115Client(cloud, http=http) as api,
+    ):
+        folder = api.ensure_folder("0", "fake-folder")
+    assert folder.file_id == "999" and folder.is_folder is True
+    assert "/open/folder/add" in calls
+
+
+def test_folder_listing_requests_directories(tmp_path):
+    cloud = settings_for(tmp_path).cloud115
+    _seed_token(cloud)
+    seen = {}
+
+    def handler(request):
+        seen.update(dict(request.url.params))
+        return httpx.Response(200, json={"state": True, "data": [], "count": 0})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        Open115Client(cloud, http=http) as api,
+    ):
+        api.list_files("0")
+    assert seen.get("show_dir") == "1"

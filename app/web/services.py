@@ -495,9 +495,15 @@ class AppContext:
                 job_id, status=status, error=exc.message, message=exc.code
             )
             logger.warning("web job %s %s: %s %s", kind, status, exc, diagnostics)
+            if status == "CANCELLED":
+                event = "BACKUP_CANCELLED" if kind == "backup" else "JOB_CANCELLED"
+                severity = "INFO"
+            else:
+                event = "BACKUP_FAILED" if kind == "backup" else "JOB_FAILED"
+                severity = "CRITICAL" if status in {"BLOCKED", "WAIT_AUTH"} else "ERROR"
             self.alerts.emit(
-                "BACKUP_FAILED" if kind == "backup" else "JOB_FAILED",
-                severity="CRITICAL" if status in {"BLOCKED", "WAIT_AUTH"} else "ERROR",
+                event,
+                severity=severity,
                 repo_id=repo_id,
                 message=f"{kind}: {exc.message}",
             )
@@ -613,6 +619,11 @@ class AppContext:
                         root_mode=root_mode,
                         cancel_event=cancel_event,
                         pause_event=pause_event,
+                        pause_callback=lambda paused: self.progress.update(
+                            job_id,
+                            phase="PAUSED" if paused else "RESTORING",
+                            message="restore paused" if paused else "restoring",
+                        ),
                     ).restore(
                         snapshot_id,
                         prefix=prefix.encode("utf-8", "surrogateescape"),

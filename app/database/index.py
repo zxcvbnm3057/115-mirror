@@ -15,9 +15,11 @@ generators in this module do that automatically.
 from __future__ import annotations
 
 import functools
+import logging
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -35,6 +37,8 @@ from app.errors import (
 from app.errors import (
     IntegrityError as AppIntegrityError,
 )
+
+logger = logging.getLogger(__name__)
 
 #: SQLite's default maximum is high on modern builds, but staying well below it
 #: keeps statements cache-friendly and avoids surprises on older builds.
@@ -814,6 +818,20 @@ class IndexStore:
             flush()
         return upserted
 
+    def delete_object(
+        self, object_id: str, *, conn: sqlite3.Connection | None = None
+    ) -> bool:
+        """Remove a GC-confirmed object row unless a segment still references it."""
+        with self._write_conn(conn) as c:
+            referenced = c.execute(
+                "SELECT 1 FROM content_segments WHERE object_id = ? LIMIT 1",
+                (object_id,),
+            ).fetchone()
+            if referenced is not None:
+                return False
+            cursor = c.execute("DELETE FROM objects WHERE object_id = ?", (object_id,))
+            return cursor.rowcount > 0
+
     def get_object(
         self, object_id: str, *, conn: sqlite3.Connection | None = None
     ) -> ObjectRecord | None:
@@ -1235,7 +1253,19 @@ class IndexStore:
             (table,),
         ).fetchone()
         if row is not None:
-            c.execute(f"DROP TABLE {_quote_identifier(table)}")
+            quoted = _quote_identifier(table)
+            for attempt in range(10):
+                try:
+                    c.execute(f"DROP TABLE {quoted}")
+                    return
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower():
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            # A concurrent reader still holds this temporary view.  It has a
+            # unique name and will never be reused, so leaving it is safer than
+            # failing the whole restore/backup job.
+            logger.warning("could not drop temporary view %s: still locked", table)
 
     def _view_select_sql(self, table: str, prefix: bytes | None) -> tuple[str, list[Any]]:
         quoted = _quote_identifier(table)

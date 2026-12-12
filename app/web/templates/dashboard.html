@@ -10,7 +10,7 @@
   <a class="button" href="/tasks/new">＋ 新建备份任务</a>
 </div>
 
-<section class="stat-grid">
+<section class="stat-grid stats-4">
   <div class="stat"><span>备份源 / 任务</span><strong>{{ totals.repos }}</strong></div>
   <div class="stat"><span>逻辑快照</span><strong>{{ totals.snapshots }}</strong></div>
   <div class="stat"><span>远端对象</span><strong>{{ totals.objects }}</strong></div>
@@ -18,7 +18,7 @@
   <div class="stat"><span>本地索引大小</span><strong>{{ totals.index_bytes | sizeformat }}</strong></div>
   <div class="stat"><span>待清理对象（GC）</span><strong>{{ totals.pending_gc }}</strong></div>
   <div class="stat"><span>最近备份</span><strong class="smaller">{{ latest[0] | dtformat if latest else '-' }}</strong></div>
-  <div class="stat"><span>最近状态</span><strong class="smaller">{{ ui.label(latest[2], ui.statuses) if latest and latest[2] else '-' }}</strong></div>
+  <div class="stat"><span>上次任务结果</span><strong class="smaller">{{ ui.label(latest[2], ui.statuses) if latest and latest[2] else '-' }}</strong></div>
 </section>
 
 <div class="two-col">

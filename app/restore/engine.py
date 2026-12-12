@@ -10,7 +10,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +76,7 @@ class RestoreExecutor:
         root_mode: bool = False,
         cancel_event: threading.Event | None = None,
         pause_event: threading.Event | None = None,
+        pause_callback: Callable[[bool], None] | None = None,
     ) -> None:
         self.index = index
         self.storage = storage
@@ -87,6 +88,8 @@ class RestoreExecutor:
         self.root_mode = root_mode
         self.cancel_event = cancel_event
         self.pause_event = pause_event
+        self.pause_callback = pause_callback
+        self._paused_reported = False
         self._downloader = getattr(storage, "downloader", None)
 
     # ------------------------------------------------------------------ public
@@ -109,9 +112,14 @@ class RestoreExecutor:
         directory_attrs: list[tuple[tuple[bytes, ...], EntryVersion, tuple[int, int]]] = []
         matched = False
         entries = self.index.view_entries(snapshot_id, prefix=prefix)
+        cancelled = False
         with contextlib.closing(entries):
             for entry in entries:
-                self._check_control()
+                try:
+                    self._check_control()
+                except OperationCancelled:
+                    cancelled = True
+                    break
                 relative = entry.path
                 if prefix != b"/":
                     if relative.startswith(prefix + b"/"):
@@ -144,6 +152,8 @@ class RestoreExecutor:
                     raise
                 except Exception as exc:  # noqa: BLE001 - per-path isolation
                     failures.append(f"{relative!r}: {type(exc).__name__}: {exc}")
+        if cancelled:
+            raise OperationCancelled("restore cancelled")
         if not matched and prefix != b"/":
             raise NotFoundError("restore path is not present in this snapshot")
         for parts, version, identity in sorted(
@@ -286,12 +296,19 @@ class RestoreExecutor:
         ):
             raise IntegrityError("restored plaintext fingerprint mismatch")
 
-    def _check_control(self) -> None:
-        while self.pause_event is not None and self.pause_event.is_set():
-            if self.cancel_event is not None and self.cancel_event.is_set():
-                raise OperationCancelled("restore cancelled")
-            time.sleep(0.2)
-        if self.cancel_event is not None and self.cancel_event.is_set():
+    def _check_control(self, *, allow_cancel: bool = True) -> None:
+        if self.pause_event is not None and self.pause_event.is_set():
+            if not self._paused_reported and self.pause_callback is not None:
+                self.pause_callback(True)
+            self._paused_reported = True
+            while self.pause_event.is_set():
+                if allow_cancel and self.cancel_event is not None and self.cancel_event.is_set():
+                    raise OperationCancelled("restore cancelled")
+                time.sleep(0.2)
+            if self._paused_reported and self.pause_callback is not None:
+                self.pause_callback(False)
+            self._paused_reported = False
+        if allow_cancel and self.cancel_event is not None and self.cancel_event.is_set():
             raise OperationCancelled("restore cancelled")
 
     def _iter_plaintext(self, entry: ViewEntry) -> Iterator[bytes]:
@@ -309,7 +326,9 @@ class RestoreExecutor:
             self.repository_key,
             expected_size=content.plaintext_size,
         ):
-            self._check_control()
+            # Do not abort in the middle of an open SQLite read cursor; the
+            # entry loop below observes cancellation after the file is closed.
+            self._check_control(allow_cancel=False)
             yield chunk
 
     def _iter_cipher(self, segments: Iterable[Any]) -> Iterator[bytes]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -29,6 +30,20 @@ class BlockMember:
             raise ValidationError("negative logical block member range")
         if self.source_offset + self.length > self.source.size:
             raise ValidationError("logical block member exceeds its source")
+
+
+def jittered_size(base: int, ratio: float, *, rng: random.Random | None = None) -> int:
+    """Return a size uniformly chosen from base*(1-ratio) .. base*(1+ratio)."""
+    if base <= 0:
+        raise ValidationError("base size must be positive")
+    if not 0.0 <= ratio < 1.0:
+        raise ValidationError("jitter ratio must be in [0, 1)")
+    if ratio == 0.0:
+        return base
+    low = max(1, int(base * (1.0 - ratio)))
+    high = max(low, int(base * (1.0 + ratio)))
+    generator = rng or random
+    return generator.randint(low, high)
 
 
 class LogicalBlockSource:

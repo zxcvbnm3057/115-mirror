@@ -21,6 +21,8 @@
       <label>授权回调地址（URI）<input name="redirect_uri" value="{{ masked['115'].redirect_uri }}" aria-describedby="settings-redirect-help"></label>
       <p class="field-help" id="settings-redirect-help">请与 115 开放平台登记的回调地址保持一致。</p>
     </div>
+    <label>115 账号并发数（备份/上传）<input type="number" min="1" name="account_concurrency" value="{{ masked['115'].account_concurrency }}"></label>
+    <p class="field-help">并发由 115 账号统一控制，所有 dataset 任务共享；任务页不再单独设置。</p>
     <button class="primary" type="submit">保存应用配置</button>
   </form>
   <form method="post" action="/settings/115/import" class="stack compact" data-confirm="导入会覆盖当前 115 凭证；继续？">
@@ -113,6 +115,13 @@
       <label class="check"><input type="checkbox" name="secure_cookies" value="yes" {% if runtime_settings.web.secure_cookies %}checked{% endif %}> 仅通过 HTTPS 发送会话 Cookie</label>
       <label class="check"><input type="checkbox" name="trust_proxy_headers" value="yes" {% if runtime_settings.web.trust_proxy_headers %}checked{% endif %}> 信任反向代理标头</label>
     </div>
+    <h3>外部只读监控 API</h3>
+    <div class="grid2">
+      <label>Bearer Token<input name="monitor_token" type="password" autocomplete="off" placeholder="{{ '已配置，留空不变' if masked.web.monitor_token_configured else '未配置' }}"></label>
+      <label>允许的 CORS 来源<input name="monitor_cors_origin" value="{{ masked.web.monitor_cors_origin }}"></label>
+    </div>
+    <p class="field-help">外部 UI 用 <code>Authorization: Bearer &lt;token&gt;</code> 轮询 <code>/api/monitor</code>；Token 留空保持现有值，填入新值即轮换。</p>
+    <label>界面显示时区<input name="display_timezone" value="{{ masked.web.display_timezone }}" placeholder="Asia/Shanghai"></label>
     <button class="primary" type="submit">保存 Web 安全设置</button>
   </form>
   <h2>资源用量与日志</h2>

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import secrets
 import shutil
+import subprocess
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, replace
@@ -22,6 +23,8 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from app import __version__
+from app.cloud115.errors import RemoteNotFoundError
 from app.database.schema import PublishState, SwitchState
 from app.errors import (
     AppError,
@@ -272,6 +275,96 @@ def api_cloud_status(request: Request):
     })
 
 
+@router.get("/api/monitor")
+def api_monitor(request: Request):
+    """Read-only aggregate for external dashboards (Bearer token required)."""
+    ctx = context(request)
+    now = time.time()
+    tasks: list[dict[str, Any]] = []
+    for record in ctx.registry.list():
+        item: dict[str, Any] = {
+            "repo_id": record.repo_id,
+            "task_id": record.task_id,
+            "name": record.name,
+            "dataset": record.dataset,
+            "source_subdir": record.source_subdir,
+            "status": record.status,
+            "last_status": record.last_status,
+            "last_error": record.last_error,
+            "last_backup_at_ns": record.last_backup_at_ns,
+            "remote_root_id": record.remote_root_id,
+            "remote_root_name": record.remote_root_name,
+            "max_remote_snapshots": record.max_remote_snapshots,
+            "source_dataset_guid": record.source_dataset_guid,
+            "stats": None,
+            "latest_snapshot": None,
+            "remote": None,
+            "error": "",
+        }
+        try:
+            handle = ctx.open_repo(record.repo_id)
+            item["stats"] = asdict(handle.index.stats())
+            snapshots = handle.index.list_snapshots()
+            if snapshots:
+                last = snapshots[-1]
+                item["latest_snapshot"] = {
+                    "snapshot_id": last.snapshot_id,
+                    "commit_order": last.commit_order,
+                    "type": last.snapshot_type,
+                    "source_created_at_ns": last.source_created_at_ns,
+                }
+            remote = _local_commit(handle)
+            if remote is not None:
+                item["remote"] = {
+                    "generation": remote.generation,
+                    "commit_id": remote.commit_id,
+                    "catalog_sha1": remote.catalog_sha1,
+                    "recovery_points": remote.recovery_points,
+                    "max_remote_snapshots": remote.max_remote_snapshots,
+                }
+        except Exception as exc:  # noqa: BLE001 - one broken repo must not break the feed
+            item["error"] = f"{type(exc).__name__}: {exc}"
+        tasks.append(item)
+
+    quota = ctx.quota.snapshot()
+    account = None
+    if quota.value is not None:
+        value = quota.value
+        account = {
+            "user_id": value.user_id,
+            "user_name": value.user_name,
+            "total_bytes": value.total_bytes,
+            "used_bytes": value.used_bytes,
+            "remain_bytes": value.remain_bytes,
+            "vip_level": value.vip_level,
+            "vip_expire": value.vip_expire,
+            "has_tp_rights": value.has_tp_rights,
+        }
+    cloud = ctx.settings.cloud115
+    return JSONResponse({
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "generated_at_epoch": now,
+        "version": __version__,
+        "jobs": [job.to_dict() for job in ctx.progress.list()],
+        "tasks": tasks,
+        "cloud_115": {
+            "quota": {
+                "state": quota.state,
+                "checked_at": quota.checked_at,
+                "updated_at": quota.updated_at,
+                "account": account,
+            },
+            "requests": ctx.cloud_status(),
+            "limits": {
+                "account_concurrency": cloud.account_concurrency,
+                "download_concurrency": cloud.download_concurrency,
+                "api_oss_fifo_concurrency": 1,
+            },
+        },
+        "alerts": ctx.alerts.tail(20),
+    })
+
+
 @router.get("/api/repos/{repo_id}/status")
 def api_repo_status(request: Request, repo_id: str):
     ctx = context(request)
@@ -346,7 +439,7 @@ def task_new_submit(
     name: str = Form(""),
     dataset: str = Form(...),
     source_subdir: str = Form(""),
-    remote_root_id: str = Form(...),
+    remote_root_id: str = Form(""),
     schedule_cron: str = Form(""),
     schedule_utc_offset_minutes: int = Form(0),
     max_remote_snapshots: str = Form(""),
@@ -391,9 +484,19 @@ def task_new_submit(
                 "ZFS is not ready: " + "; ".join(environment.problems)
             )
         dataset_guid = adapter.dataset_guid()
-        remote = ctx.storage().get_info(remote_root_id)
-        if not remote.is_folder:
-            raise ValidationError("remote root id must be a 115 folder")
+        remote_root_id = remote_root_id.strip()
+        if remote_root_id:
+            remote = ctx.storage().get_info(remote_root_id)
+            if not remote.is_folder:
+                raise ValidationError("remote root id must be a 115 folder")
+        else:
+            safe_name = "".join(
+                ch for ch in (name or dataset.split("/")[-1] or "nasbackup")
+                if ch.isalnum() or ch in "-_"
+            )[:40] or "nasbackup"
+            folder_name = f"{safe_name}-{secrets.token_hex(3)}"
+            remote = ctx.storage().ensure_folder("0", folder_name)
+            remote_root_id = remote.file_id
 
         repo_id = secrets.token_hex(8)
         task_id = secrets.token_hex(8)
@@ -441,7 +544,7 @@ def task_new_submit(
             schedule_utc_offset_minutes=int(schedule_utc_offset_minutes),
             max_remote_snapshots=max_snapshots,
             full_hash_interval_days=int(full_hash_interval_days),
-            concurrency=int(concurrency),
+            concurrency=ctx.effective_settings().cloud115.account_concurrency,
             notes=notes,
             repo_id=repo_id,
             task_id=task_id,
@@ -496,6 +599,10 @@ def task_detail(request: Request, repo_id: str):
         remote_status=remote_status,
         remote_error=remote_error,
         zfs_environment=zfs_environment,
+        block_jitter=handle.ledger.get_config(
+            "block_size_jitter_ratio",
+            ctx.settings.resources.block_size_jitter_ratio,
+        ),
         job=ctx.job_for_repo(repo_id),
     )
 
@@ -545,6 +652,7 @@ def task_settings(
     split_enabled: str = Form(""),
     pack_small_files_enabled: str = Form(""),
     logical_block_max_bytes: int = Form(0),
+    block_size_jitter_ratio: float = Form(0.2),
     small_file_max_bytes: int = Form(0),
     confirm: str = Form(""),
     csrf_token: str = Form(""),
@@ -571,7 +679,7 @@ def task_settings(
         schedule_utc_offset_minutes=int(schedule_utc_offset_minutes),
         max_remote_snapshots=max_snapshots,
         full_hash_interval_days=int(full_hash_interval_days),
-        concurrency=int(concurrency),
+        concurrency=ctx.effective_settings().cloud115.account_concurrency,
     )
     handle = ctx.open_repo(repo_id)
     handle.ledger.set_max_remote_snapshots(max_snapshots)
@@ -580,10 +688,15 @@ def task_settings(
     handle.ledger.set_schedule_utc_offset_minutes(int(schedule_utc_offset_minutes))
     handle.ledger.set_config("split_enabled", split_enabled == "yes")
     handle.ledger.set_config("pack_small_files_enabled", pack_small_files_enabled == "yes")
+    if not 0.0 <= float(block_size_jitter_ratio) < 1.0:
+        raise ValidationError("block size jitter ratio must be in [0, 1)")
     if logical_block_max_bytes > 0:
         handle.ledger.set_config(
             "logical_block_max_bytes", int(logical_block_max_bytes)
         )
+    handle.ledger.set_config(
+        "block_size_jitter_ratio", float(block_size_jitter_ratio)
+    )
     if small_file_max_bytes > 0:
         handle.ledger.set_config("small_file_max_bytes", int(small_file_max_bytes))
     message = "settings updated"
@@ -596,6 +709,59 @@ def task_settings(
     return RedirectResponse(
         f"/tasks/{repo_id}?msg={quote(message, safe='')}", status_code=303
     )
+
+
+@router.post("/tasks/{repo_id}/delete")
+def task_delete(
+    request: Request,
+    repo_id: str,
+    confirm: str = Form(""),
+    csrf_token: str = Form(""),
+):
+    check_csrf(request, csrf_token)
+    if confirm != "yes":
+        raise ValidationError("deleting a task requires explicit confirmation")
+    ctx = context(request)
+    record = ctx.registry.get(repo_id)
+    if record.status != "RETIRED":
+        raise ValidationError("retire the task before deleting it")
+    storage = ctx.storage()
+    try:
+        root = storage.get_info(record.remote_root_id)
+    except RemoteNotFoundError:
+        root = None
+    if root is not None:
+        if not root.parent_id:
+            raise ValidationError("cannot resolve the remote root parent; refusing deletion")
+        # Delete the dedicated remote folder first.  If this fails, keep local data
+        # so the operator can retry instead of leaving an unreferenced remote tree.
+        storage.delete_files(root.parent_id, [record.remote_root_id])
+    ctx.invalidate_repo(repo_id)
+    db_dir = Path(record.db_path).parent
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
+    # Release task-owned local ZFS snapshots.  The task id is part of the name.
+    prefix = f"{ctx.effective_settings().zfs.snapshot_prefix}-{record.task_id}-"
+    try:
+        listing = subprocess.run(
+            [str(ctx.effective_settings().zfs.binary), "list", "-H", "-o", "name", "-t", "snapshot"],
+            capture_output=True, text=True, timeout=30,
+        )
+        for name in listing.stdout.splitlines():
+            if prefix in name:
+                subprocess.run(
+                    [str(ctx.effective_settings().zfs.binary), "release", "nasbackup", name],
+                    capture_output=True, timeout=30,
+                )
+                subprocess.run(
+                    [str(ctx.effective_settings().zfs.binary), "destroy", name],
+                    capture_output=True, timeout=30,
+                )
+    except Exception:  # noqa: BLE001 - DB/remote deletion already succeeded
+        pass
+    ctx.registry.delete(repo_id)
+    ctx.audit.record("task.delete", target=repo_id, client_ip=client_ip(request))
+    return RedirectResponse("/tasks?msg=task+deleted", status_code=303)
 
 
 @router.post("/tasks/{repo_id}/repair")
@@ -682,24 +848,70 @@ def snapshot_browse(
     snapshot_id = snapshot_id or snapshots[-1].snapshot_id
     if snapshot_id not in ids:
         raise NotFoundError(f"snapshot not found: {snapshot_id}")
-    limit = 200
+    limit = 50
     offset = max(0, (int(page) - 1) * limit)
     entries = []
+    has_more = False
     if q.strip():
         entries = handle.index.search_view(
             snapshot_id, q.strip().encode("utf-8", "surrogateescape"), limit=limit, offset=offset
         )
+        has_more = len(entries) == limit
     else:
         prefix = normalize_ui_path(path)
-        entries = handle.index.browse_view(
-            snapshot_id, prefix, limit=limit, offset=offset
-        )
+        if not prefix.endswith(b"/"):
+            prefix += b"/"
+        # view_entries(prefix) returns the whole subtree; the content pane must
+        # show only direct children so the tree, not the table, controls depth.
+        all_entries = handle.index.view_entries(snapshot_id, prefix=prefix)
+        with contextlib.closing(all_entries):
+            children = [
+                entry for entry in all_entries
+                if entry.path.rsplit(b"/", 1)[0] + b"/" == prefix
+            ]
+        entries = children[offset:offset + limit]
+        has_more = offset + limit < len(children)
     content_meta = {}
     for entry in entries:
         if entry.version.content_id:
             content = handle.index.get_content(entry.version.content_id)
             if content is not None:
                 content_meta[entry.version.entry_version_id] = content
+    # Directory-only tree for the left navigation.  Only directories are
+    # materialized; file rows stay in the paginated content table.
+    tree: dict[str, Any] = {"name": "/", "path": "/", "children": []}
+    lookup: dict[str, dict[str, Any]] = {"/": tree}
+    try:
+        all_entries = handle.index.view_entries(snapshot_id)
+        with contextlib.closing(all_entries):
+            dir_paths = sorted(
+                entry.path.decode("utf-8", "backslashreplace")
+                for entry in all_entries
+                if entry.version.entry_type == "DIRECTORY"
+            )
+        for dir_path in dir_paths:
+            if not dir_path or dir_path == "/":
+                continue
+            current = tree
+            prefix = ""
+            for part in [p for p in dir_path.split("/") if p]:
+                prefix += "/" + part
+                node = lookup.get(prefix)
+                if node is None:
+                    node = {"name": part, "path": prefix, "children": []}
+                    lookup[prefix] = node
+                    current["children"].append(node)
+                current = node
+    except Exception:  # noqa: BLE001 - tree is optional; content table still works
+        tree = {"name": "/", "path": "/", "children": []}
+    open_paths = {"/"}
+    prefix = ""
+    path_text = normalize_ui_path(path)
+    if isinstance(path_text, bytes):
+        path_text = path_text.decode("utf-8", "backslashreplace")
+    for part in [p for p in path_text.split("/") if p]:
+        prefix += "/" + part
+        open_paths.add(prefix)
     return render(
         request,
         "snapshot_browse.html",
@@ -711,7 +923,9 @@ def snapshot_browse(
         entries=entries,
         content_meta=content_meta,
         page=int(page),
-        has_more=len(entries) == limit,
+        has_more=has_more,
+        tree=tree,
+        open_paths=open_paths,
         job=ctx.job_for_repo(repo_id),
     )
 
@@ -930,7 +1144,7 @@ def restore_control(
         f"restore.{action}", target=repo, client_ip=client_ip(request)
     )
     return RedirectResponse(
-        f"/restore?repo={repo}&msg=restore+{action}+requested", status_code=303
+        f"/running?msg=restore+{action}+requested", status_code=303
     )
 
 
@@ -963,8 +1177,10 @@ def restore_run(
         apply_owner=apply_owner == "yes",
         root_mode=root_mode == "yes",
     )
+    # The restore page performs large index reads; keep it off the event path
+    # while the restore is writing, and show progress/controls on /running.
     return RedirectResponse(
-        f"/restore?repo={repo}&snapshot={snapshot}&msg=restore+scheduled+({job_id})",
+        f"/running?msg=restore+scheduled+({job_id})",
         status_code=303,
     )
 
@@ -1031,16 +1247,21 @@ def restore_download(
 
 
 @router.get("/storage", response_class=HTMLResponse)
-def storage_page(request: Request, repo: str = ""):
+def storage_page(request: Request, page: int = 1):
     ctx = context(request)
+    per_page = 10
+    records = ctx.registry.list()
+    total = len(records)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = max(1, min(int(page), pages))
+    start = (page - 1) * per_page
     rows = []
-    for record in ctx.registry.list():
-        row: dict[str, Any] = {"record": record, "error": "", "stats": None, "objects": [], "gc": [], "catalog": None}
+    for record in records[start:start + per_page]:
+        row: dict[str, Any] = {"record": record, "error": "", "stats": None, "gc_count": 0, "catalog": None}
         try:
             handle = ctx.open_repo(record.repo_id)
             row["stats"] = handle.index.stats()
-            row["objects"] = handle.index.list_objects(limit=10)
-            row["gc"] = handle.ledger.list_gc_candidates()
+            row["gc_count"] = len(handle.ledger.list_gc_candidates())
             row["catalog"] = _local_commit(handle)
         except Exception as exc:  # noqa: BLE001
             row["error"] = f"{type(exc).__name__}: {exc}"
@@ -1049,11 +1270,7 @@ def storage_page(request: Request, repo: str = ""):
     disk = None
     try:
         usage = shutil.disk_usage(request.state.settings.paths.data_dir)
-        disk = {
-            "total": usage.total,
-            "used": usage.used,
-            "free": usage.free,
-        }
+        disk = {"total": usage.total, "used": usage.used, "free": usage.free}
     except OSError:
         pass
     return render(
@@ -1063,8 +1280,9 @@ def storage_page(request: Request, repo: str = ""):
         quota=quota_state.value,
         quota_state=quota_state,
         disk=disk,
-        selected=repo,
-        job=ctx.job_for_repo(repo) if repo else None,
+        page=page,
+        pages=pages,
+        total=total,
     )
 
 
@@ -1105,12 +1323,16 @@ def settings_115(
     app_id: str = Form(...),
     app_secret: str = Form(""),
     redirect_uri: str = Form(""),
+    account_concurrency: int = Form(2),
     csrf_token: str = Form(""),
 ):
     check_csrf(request, csrf_token)
     ctx = context(request)
     ctx.runtime.save_115(
-        app_id=app_id, app_secret=app_secret or None, redirect_uri=redirect_uri
+        app_id=app_id,
+        app_secret=app_secret or None,
+        redirect_uri=redirect_uri,
+        account_concurrency=int(account_concurrency),
     )
     ctx.audit.record(
         "settings.115.update",
@@ -1239,6 +1461,9 @@ def settings_retention(
         rollback_window_seconds=int(rollback_window_seconds),
         gc_isolation_seconds=int(gc_isolation_seconds),
     )
+    # Cached RemoteSnapshotService instances capture the old retention windows.
+    for record in ctx.registry.list():
+        ctx.invalidate_repo(record.repo_id)
     ctx.audit.record(
         "settings.retention",
         details={
@@ -1277,6 +1502,9 @@ def settings_web(
     secure_cookies: str = Form(""),
     trust_proxy_headers: str = Form(""),
     max_request_bytes: int = Form(2 * 1024 * 1024),
+    monitor_token: str = Form(""),
+    monitor_cors_origin: str = Form("*"),
+    display_timezone: str = Form("Asia/Shanghai"),
     csrf_token: str = Form(""),
 ):
     check_csrf(request, csrf_token)
@@ -1290,12 +1518,18 @@ def settings_web(
         secure_cookies=secure_cookies == "yes",
         trust_proxy_headers=trust_proxy_headers == "yes",
         max_request_bytes=max_request_bytes,
+        monitor_token=monitor_token.strip(),
+        monitor_cors_origin=(monitor_cors_origin or "*").strip(),
+        display_timezone=(display_timezone or "Asia/Shanghai").strip(),
     )
     request.app.state.auth.configure(
         session_ttl_seconds=session_ttl_seconds,
         max_login_attempts=login_max_attempts,
         login_window_seconds=login_window_seconds,
         lockout_seconds=lockout_seconds,
+    )
+    request.app.state.templates.env.globals["display_timezone"] = (
+        display_timezone or "Asia/Shanghai"
     )
     ctx.audit.record(
         "settings.web",

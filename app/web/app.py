@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import inspect
 import logging
 import secrets
@@ -9,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -73,7 +74,7 @@ def create_app(
     )
     web_dir = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(web_dir / "templates"))
-    _install_template_helpers(templates)
+    _install_template_helpers(templates, effective.web.display_timezone)
     progress_limiter = CapacityLimiter(4)
 
     @asynccontextmanager
@@ -143,6 +144,62 @@ def create_app(
         request.state.session = session
         request.state.settings = current
         request.state.client_ip = _client_ip(request, current.web.trust_proxy_headers)
+
+        if path == "/api/monitor":
+            configured_origin = (current.web.monitor_cors_origin or "*").strip()
+            request_origin = request.headers.get("origin", "").strip()
+            allowed_origins = {
+                item.strip() for item in configured_origin.split(",") if item.strip()
+            }
+            origin_allowed = (
+                configured_origin == "*"
+                or not request_origin
+                or request_origin in allowed_origins
+            )
+            if not origin_allowed:
+                logger.warning(
+                    "monitor API CORS rejected origin=%s path=%s",
+                    request_origin or "-",
+                    path,
+                )
+                return JSONResponse(
+                    {"error": "origin not allowed", "origin": request_origin},
+                    status_code=403,
+                    headers={"Vary": "Origin"},
+                )
+            if configured_origin == "*":
+                allow_origin = "*"
+            elif request_origin:
+                allow_origin = request_origin
+            else:
+                allow_origin = next(iter(allowed_origins), "")
+            cors = {
+                "Access-Control-Allow-Origin": allow_origin,
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                "Access-Control-Max-Age": "600",
+                "Vary": "Origin",
+            }
+            if request.method == "OPTIONS":
+                return Response(status_code=204, headers=cors)
+            configured = current.web.monitor_token.strip()
+            if not configured:
+                return JSONResponse(
+                    {"error": "monitor API disabled; set web.monitor_token"},
+                    status_code=503,
+                    headers=cors,
+                )
+            supplied = request.headers.get("authorization", "")
+            if not hmac.compare_digest(supplied, f"Bearer {configured}"):
+                return JSONResponse(
+                    {"error": "invalid or missing bearer token"},
+                    status_code=401,
+                    headers=cors,
+                )
+            response = await call_next(request)
+            for key, value in cors.items():
+                response.headers[key] = value
+            return response
 
         csrf_cookie = request.cookies.get(CSRF_COOKIE, "")
         new_cookie = False
@@ -231,8 +288,9 @@ def _quote(value: str) -> str:
     return quote(value[:1000], safe="")
 
 
-def _install_template_helpers(templates: Jinja2Templates) -> None:
+def _install_template_helpers(templates: Jinja2Templates, display_timezone: str = "Asia/Shanghai") -> None:
     import datetime as dt
+    from zoneinfo import ZoneInfo
     from urllib.parse import quote
 
     from app.utils.time import format_duration, ns_to_datetime
@@ -261,7 +319,14 @@ def _install_template_helpers(templates: Jinja2Templates) -> None:
             moment = ns_to_datetime(int(value))
         else:
             moment = dt.datetime.fromtimestamp(float(value), tz=dt.UTC)
-        return moment.strftime("%Y-%m-%d %H:%M:%SZ") if moment else "-"
+        if moment is None:
+            return "-"
+        zone_name = templates.env.globals.get("display_timezone", display_timezone)
+        try:
+            zone = ZoneInfo(zone_name or "Asia/Shanghai")
+        except Exception:  # noqa: BLE001 - invalid configured zone falls back to UTC
+            zone = dt.UTC
+        return moment.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %z")
 
     def duration(value: float | None) -> str:
         return format_duration(value)
@@ -274,6 +339,7 @@ def _install_template_helpers(templates: Jinja2Templates) -> None:
     templates.env.filters["modeformat"] = lambda value: oct(int(value or 0) & 0o7777)
     templates.env.filters["offsetformat"] = _format_offset
     templates.env.globals["app_version"] = __version__
+    templates.env.globals["display_timezone"] = display_timezone
 
 
 def _format_offset(minutes: int | None) -> str:

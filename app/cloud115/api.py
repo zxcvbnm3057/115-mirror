@@ -518,6 +518,10 @@ class Open115Client:
             "offset": max(0, int(offset)),
             "o": order,
             "asc": 1 if ascending else 0,
+            # 115 defaults show_dir=0 and then omits child folders entirely.
+            # Without this, ensure_folder can never discover an existing shard
+            # folder and every later backup fails with "directory already exists".
+            "show_dir": 1,
         }
         payload = self._call("GET", "/open/ufile/files", params=params, idempotent=True)
         items = payload.get("data")
@@ -624,6 +628,14 @@ class Open115Client:
         except RateLimitedError:
             raise
         except (RemoteWriteUncertainError, TransientUpstreamError) as exc:
+            created = self._reconcile_folder_create(parent, name, exc)
+        except UpstreamError as exc:
+            # A concurrent or previously interrupted create can make folder/add
+            # report an already-existing name even when the child listing was
+            # stale. Reconcile against the authoritative child list instead of
+            # failing the whole backup.
+            if not _is_already_exists_error(exc):
+                raise
             created = self._reconcile_folder_create(parent, name, exc)
         # Verify the created folder is a child of the requested parent.
         try:
@@ -960,6 +972,16 @@ def _state_ok(payload: Mapping[str, Any]) -> bool:
     if "state" in payload:
         return as_bool(payload.get("state"))
     return _code(payload) == 0
+
+
+_ALREADY_EXISTS_MARKERS = (
+    "已存在", "名称已存在", "already exists", "already exist",
+)
+
+
+def _is_already_exists_error(exc: Exception) -> bool:
+    message = str(getattr(exc, "message", exc)).casefold()
+    return any(marker.casefold() in message for marker in _ALREADY_EXISTS_MARKERS)
 
 
 def _is_rate_limited(payload: Mapping[str, Any]) -> bool:

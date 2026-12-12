@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from app.backup.engine import BackupExecutor
-from app.errors import BlockedError
+from app.errors import BlockedError, OperationCancelled
 from app.snapshot.layout import RemoteLayout
 from app.snapshot.zfs import ZfsAdapter
 
@@ -109,7 +109,7 @@ class ExecutableBackupEngine:
 
         def progress(phase: str, done: int, total: int, message: str) -> None:
             if cancel_event.is_set():
-                raise BlockedError("backup cancelled")
+                raise OperationCancelled("backup cancelled")
             ctx.progress.update(
                 job_id,
                 phase=phase,

@@ -51,6 +51,13 @@ def _float(value: Any, name: str, minimum: float | None = None) -> float:
     return result
 
 
+def _ratio(value: Any, name: str) -> float:
+    result = _float(value, name, 0.0)
+    if result >= 1.0:
+        raise ConfigError(f"{name} must be < 1")
+    return result
+
+
 def _bool(value: Any, name: str) -> bool:
     if isinstance(value, bool):
         return value
@@ -106,6 +113,9 @@ class WebSettings:
     scheduler_enabled: bool = True
     scheduler_poll_seconds: float = 15.0
     restore_root: Path = Path("/restore")
+    monitor_token: str = ""
+    monitor_cors_origin: str = "*"
+    display_timezone: str = "Asia/Shanghai"
 
     def __post_init__(self) -> None:
         root = self.restore_root
@@ -176,6 +186,7 @@ class ResourceSettings:
     split_enabled: bool = False
     pack_small_files_enabled: bool = False
     logical_block_max_bytes: int = 256 * MIB
+    block_size_jitter_ratio: float = 0.2
     small_file_max_bytes: int = 1 * MIB
     hash_interval_days: int = 30
     db_integrity_interval_days: int = 7
@@ -273,6 +284,7 @@ class Settings:
                 "split_enabled": self.resources.split_enabled,
                 "pack_small_files_enabled": self.resources.pack_small_files_enabled,
                 "logical_block_max_bytes": self.resources.logical_block_max_bytes,
+                "block_size_jitter_ratio": self.resources.block_size_jitter_ratio,
                 "small_file_max_bytes": self.resources.small_file_max_bytes,
                 "hash_interval_days": self.resources.hash_interval_days,
             },
@@ -314,6 +326,9 @@ _ENV_OVERRIDES: dict[str, tuple[str, str]] = {
     "NASB_WEB_SCHEDULER_ENABLED": ("web", "scheduler_enabled"),
     "NASB_WEB_SCHEDULER_POLL_SECONDS": ("web", "scheduler_poll_seconds"),
     "NASB_WEB_RESTORE_ROOT": ("web", "restore_root"),
+    "NASB_WEB_MONITOR_TOKEN": ("web", "monitor_token"),
+    "NASB_WEB_MONITOR_CORS_ORIGIN": ("web", "monitor_cors_origin"),
+    "NASB_WEB_DISPLAY_TIMEZONE": ("web", "display_timezone"),
     "NASB_115_APP_ID": ("cloud115", "app_id"),
     "NASB_115_APP_SECRET": ("cloud115", "app_secret"),
     "NASB_115_REDIRECT_URI": ("cloud115", "redirect_uri"),
@@ -396,6 +411,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
             _get(web_raw, "max_request_bytes", 2 * MIB), "web.max_request_bytes", 1024
         ),
         restore_root=Path(str(_get(web_raw, "restore_root", "/restore"))),
+        monitor_token=str(_get(web_raw, "monitor_token", "")),
+        monitor_cors_origin=str(_get(web_raw, "monitor_cors_origin", "*")),
+        display_timezone=str(_get(web_raw, "display_timezone", "Asia/Shanghai")),
     )
 
     cloud_raw = raw.get("115", {})
@@ -569,6 +587,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
             _get(res_raw, "logical_block_max_bytes", 256 * MIB),
             "resources.logical_block_max_bytes",
             MIB,
+        ),
+        block_size_jitter_ratio=_ratio(
+            _get(res_raw, "block_size_jitter_ratio", 0.2),
+            "resources.block_size_jitter_ratio",
         ),
         small_file_max_bytes=_int(
             _get(res_raw, "small_file_max_bytes", 1 * MIB),

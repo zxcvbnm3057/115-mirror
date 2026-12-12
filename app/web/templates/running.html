@@ -3,7 +3,14 @@
 {% block title %}运行状态 · NAS 115 Backup{% endblock %}
 {% block content %}
 <div class="page-head"><div><h1>运行状态</h1><p class="muted">查看备份、恢复和维护任务的进度。列表每 2 秒更新，服务重启后不保留此列表。</p></div></div>
-<section class="panel" data-running-poll="1" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
+{% for job in jobs %}{% if job.kind == 'restore' and job.status == 'RUNNING' %}
+<div class="button-row">
+  <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="pause"><button class="button" type="submit">暂停恢复</button></form>
+  <form method="post" action="/restore/control" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="resume"><button class="button" type="submit">继续恢复</button></form>
+  <form method="post" action="/restore/control" class="inline" data-confirm="取消会停止当前恢复；已写入的目标文件可能保留。确定继续？"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="repo" value="{{ job.repo_id }}"><input type="hidden" name="action" value="cancel"><button class="danger" type="submit">取消恢复</button></form>
+</div>
+{% endif %}{% endfor %}
+<section class="panel" data-running-poll="1" data-timezone="{{ display_timezone }}" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
   <div class="table-wrap"><table>
     <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>当前阶段</th><th>状态</th><th>进度</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
     <tbody id="running-body">
@@ -11,7 +18,13 @@
       <tr>
         <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ ui.label(job.kind, ui.kinds) }}</td><td>{{ ui.phase(job.phase) }}</td>
         <td>{{ ui.status(job.status) }}</td>
-        <td>{% if job.total %}{{ job.done }} / {{ job.total }}{% else %}{{ job.done }}{% endif %}</td>
+        <td>
+          {% if job.total and job.total > 1048576 %}
+            <div class="progress-line">{{ ui.bytesize(job.done) }} / {{ ui.bytesize(job.total) }} · {{ (job.done * 100) // job.total }}%</div>
+            <progress class="progress" max="{{ job.total }}" value="{{ job.done }}"></progress>
+          {% elif job.total %}{{ job.done }} / {{ job.total }}
+          {% else %}{{ job.done if job.done else '—' }}{% endif %}
+        </td>
         <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
       </tr>
     {% else %}<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}

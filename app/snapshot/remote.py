@@ -1893,6 +1893,16 @@ class RemoteSnapshotService:
                     break
                 if result == GcState.DELETED:
                     deleted += 1
+                    # Drop the local row of an object whose remote deletion was
+                    # confirmed; otherwise remote verification reports it as
+                    # missing forever.  Referenced objects are never purged.
+                    try:
+                        self.index.delete_object(candidate.object_id)
+                    except Exception:  # noqa: BLE001 - GC must not fail on local cleanup
+                        logger.warning(
+                            "could not purge deleted object row %s",
+                            candidate.object_id,
+                        )
                     if self._is_catalog_candidate(candidate.object_id):
                         retired_generations.add(generation)
                 elif result == GcState.BLOCKED:
