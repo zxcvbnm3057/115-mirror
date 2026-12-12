@@ -6,6 +6,7 @@ import os
 import time
 import uuid
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -414,6 +415,75 @@ def test_restore_symlink_without_data_object(tmp_path):
     link = target / "link"
     assert link.is_symlink()
     assert os.readlink(link) == "../target"
+
+
+def test_backup_resumes_checkpoint_after_interruption(env):
+    adapter = env["adapter"]
+    ledger = env["ledger"]
+    settings = env["settings"]
+    sizes = {b"a.bin": 100, b"b.bin": 100, b"c.bin": 100}
+    adapter.runner.set_live_tree(
+        "tank/data",
+        {name: bytes([65 + index]) * size for index, (name, size) in enumerate(sizes.items())},
+    )
+    block_max = BLOCK_HEADER_SIZE + _cipher_size(100, settings)
+    ledger.set_config("pack_small_files_enabled", True)
+    ledger.set_config("split_enabled", False)
+    ledger.set_config("logical_block_max_bytes", block_max)
+    ledger.set_config("small_file_max_bytes", _cipher_size(100, settings))
+    ledger.set_config("split_jitter_ratio", 0.0)
+    ledger.set_config("pack_jitter_ratio", 0.0)
+
+    raised = {"count": 0}
+
+    def interrupt_after_first_object(point):
+        if point == "after_upload_object" and raised["count"] == 0:
+            raised["count"] += 1
+            raise KeyboardInterrupt
+
+    first = BackupExecutor(
+        repo_id="backuprepo",
+        dataset="tank/data",
+        source_subdir="",
+        database=env["db"],
+        index=env["index"],
+        ledger=ledger,
+        layout=env["layout"],
+        storage=env["storage"],
+        zfs=adapter,
+        settings=settings,
+        repo_key=env["repo_key"],
+        work_dir=env["tmp"] / "work-resume-1",
+        fault_hook=interrupt_after_first_object,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        first.run()
+    task = ledger.list_tasks(limit=1)[0]
+    assert task.status == "ABANDONED"
+    assert task.temporary_index_path
+    assert Path(task.temporary_index_path).is_file()
+    assert env["index"].latest_snapshot() is None
+
+    second = BackupExecutor(
+        repo_id="backuprepo",
+        dataset="tank/data",
+        source_subdir="",
+        database=env["db"],
+        index=env["index"],
+        ledger=ledger,
+        layout=env["layout"],
+        storage=env["storage"],
+        zfs=adapter,
+        settings=settings,
+        repo_key=env["repo_key"],
+        work_dir=env["tmp"] / "work-resume-2",
+    ).run()
+    assert second.task_id == task.task_id
+    assert second.generation == 1
+    assert second.files == 3
+    assert second.scan.entries == 3
+    assert 1 <= second.uploaded_objects < 3
+    assert ledger.list_tasks(limit=1)[0].temporary_index_path is None
 
 
 def test_backup_crash_after_catalog_recovers_and_next_backup_continues(env):

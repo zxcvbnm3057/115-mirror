@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import queue
 import re
 import secrets
 import threading
@@ -52,7 +53,7 @@ from app.database.index import (
 )
 from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
-from app.database.schema import TaskStatus
+from app.database.schema import CREATE_SCAN_CURRENT_SQL, TaskStatus
 from app.errors import (
     AppError,
     BlockedError,
@@ -65,7 +66,7 @@ from app.hasher import Fingerprinter
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout, object_name
 from app.snapshot.remote import RemoteSnapshotService, repository_lock_path
-from app.snapshot.zfs import ZfsAdapter, ZfsDiffType, snapshot_name
+from app.snapshot.zfs import SnapshotInfo, ZfsAdapter, ZfsDiffType, snapshot_name
 from app.utils.atomic import FileLock
 from app.utils.time import utc_now_ns
 
@@ -92,6 +93,13 @@ class _PendingMember:
     plaintext_size: int
     plaintext_sha1: str
     plaintext_blake3: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumeState:
+    task: TaskRecord
+    snapshot: SnapshotInfo
+    candidate_path: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +225,10 @@ class BackupExecutor:
         self._upload_workers: list[threading.Thread] = []
         self._upload_controller: UploadBufferController | None = None
         self._upload_error: BaseException | None = None
-        self._upload_results: list[Any] = []
+        self._checkpoint_queue: queue.Queue[Any] | None = None
+        self._checkpoint_thread: threading.Thread | None = None
+        self._checkpoint_db: Database | None = None
+        self._checkpoint_error: BaseException | None = None
         self._result_lock = threading.RLock()
         self._layout_lock = threading.RLock()
         self._open_sources: list[Any] = []
@@ -231,6 +242,7 @@ class BackupExecutor:
         self._scan_complete = False
         self._expected_upload_bytes = 0
         self._expected_lock = threading.Lock()
+        self._scan_batch: list[tuple[Any, ...]] = []
         self._last_progress_emit = 0.0
         with contextlib.suppress(Exception):
             self._faulted_objects = {
@@ -335,9 +347,87 @@ class BackupExecutor:
         if self.repo_key is None or len(self.repo_key) != 32:
             raise ValidationError("a valid repository key is required before starting a backup")
         with FileLock(repository_lock_path(self.ledger), timeout=0):
-            self.ledger.interrupt_running_tasks()
+            interrupted = self.ledger.interrupt_running_tasks()
             self._recover_remote_commits()
-            return self._run_locked()
+            candidates = list(interrupted)
+            seen = {task.task_id for task in candidates}
+            candidates.extend(
+                task
+                for task in self.ledger.list_tasks(limit=20, status=TaskStatus.ABANDONED)
+                if task.task_id not in seen
+            )
+            resume = self._find_resume(candidates)
+            return self._run_locked(resume=resume)
+
+    def _find_resume(self, abandoned: list[TaskRecord]) -> _ResumeState | None:
+        """Find an interrupted backup with a usable candidate index + snapshot."""
+        if not abandoned:
+            return None
+        try:
+            live_meta = self.index.meta()
+        except Exception:  # noqa: BLE001 - cannot safely resume without an index
+            return None
+        expected_guid = live_meta.source_dataset_guid
+        live_snapshots = self.index.list_snapshots()
+        live_guids = {item.source_snapshot_guid for item in live_snapshots}
+        for task in sorted(abandoned, key=lambda item: item.started_at_ns, reverse=True):
+            if (
+                task.task_type != "BACKUP"
+                or not task.temporary_index_path
+                or not task.source_snapshot_guid
+                or task.source_snapshot_guid in live_guids
+            ):
+                continue
+            candidate_path = Path(task.temporary_index_path)
+            if not candidate_path.is_file():
+                continue
+            try:
+                probe = Database(candidate_path, create=False)
+                try:
+                    index = IndexStore(probe, self.repo_id)
+                    meta = index.meta()
+                    live_meta = self.index.meta()
+                    if (
+                        meta.source_dataset_guid != expected_guid
+                        or meta.generation != live_meta.generation
+                        or meta.commit_id != live_meta.commit_id
+                    ):
+                        continue
+                    if any(
+                        item.source_snapshot_guid == task.source_snapshot_guid
+                        for item in index.list_snapshots()
+                    ):
+                        # The previous run already inserted this snapshot;
+                        # continuing would need a publish-only recovery path.
+                        continue
+                finally:
+                    probe.close()
+            except Exception:  # noqa: BLE001 - damaged candidate cannot resume
+                continue
+            try:
+                snapshots = self.zfs.list_snapshots(
+                    prefix=f"{self.settings.zfs.snapshot_prefix}-"
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            snapshot = next(
+                (item for item in snapshots if item.guid == task.source_snapshot_guid),
+                None,
+            )
+            if snapshot is None or snapshot.dataset != self.dataset:
+                continue
+            try:
+                self.zfs.ensure_hold(snapshot.full_name)
+            except Exception:  # noqa: BLE001
+                continue
+            logger.info(
+                "resuming backup task %s from candidate %s and snapshot %s",
+                task.task_id,
+                candidate_path,
+                snapshot.name,
+            )
+            return _ResumeState(task=task, snapshot=snapshot, candidate_path=candidate_path)
+        return None
 
     def _recover_remote_commits(self) -> None:
         service = RemoteSnapshotService(
@@ -355,23 +445,26 @@ class BackupExecutor:
             raise BlockedError("remote commit recovery failed; verify the repository before backup")
         service.preflight_publish()
 
-    def _run_locked(self) -> BackupOutcome:
-        task_id = uuid.uuid4().hex[:16]
-        started = utc_now_ns()
-        self.ledger.create_task(
-            TaskRecord(
-                task_id=task_id,
-                task_type="BACKUP",
-                phase="PINNING",
-                status=TaskStatus.RUNNING,
-                started_at_ns=started,
+    def _run_locked(self, resume: _ResumeState | None = None) -> BackupOutcome:
+        resume_task = resume.task if resume is not None else None
+        task_id = resume_task.task_id if resume_task is not None else uuid.uuid4().hex[:16]
+        started = resume_task.started_at_ns if resume_task is not None else utc_now_ns()
+        if resume_task is None:
+            self.ledger.create_task(
+                TaskRecord(
+                    task_id=task_id,
+                    task_type="BACKUP",
+                    phase="PINNING",
+                    status=TaskStatus.RUNNING,
+                    started_at_ns=started,
+                )
             )
-        )
-        snapshot = None
-        candidate_path: Path | None = None
+        snapshot = resume.snapshot if resume is not None else None
+        candidate_path: Path | None = resume.candidate_path if resume is not None else None
         candidate_db: Database | None = None
         published = False
         publish_started = False
+        discard_checkpoint = False
         try:
             self._report("PINNING", message="checking ZFS and creating snapshot")
             environment = self.zfs.check_environment()
@@ -385,26 +478,57 @@ class BackupExecutor:
                     raise AppError(
                         "source dataset GUID no longer matches this repository"
                     )
-            name = snapshot_name(self.settings.zfs.snapshot_prefix, task_id)
-            snapshot = self.zfs.create_and_hold(name)
-            self._update_task(
-                task_id,
-                phase="SCANNING",
-                source_snapshot_guid=snapshot.guid,
-            )
-            root = self.zfs.snapshot_mount_path(
-                snapshot.name,
-                subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
-            )
-            self._report("SCANNING", message=f"scanning {root}", force=True)
+            if resume_task is None:
+                name = snapshot_name(self.settings.zfs.snapshot_prefix, task_id)
+                snapshot = self.zfs.create_and_hold(name)
+                self._update_task(
+                    task_id,
+                    phase="SCANNING",
+                    source_snapshot_guid=snapshot.guid,
+                )
+                root = self.zfs.snapshot_mount_path(
+                    snapshot.name,
+                    subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
+                )
+                self._report("SCANNING", message=f"scanning {root}", force=True)
+                candidate_path = self.database.path.parent / (
+                    f".candidate-{task_id}.db"
+                )
+                self.database.backup_to(candidate_path)
+                self._update_task(
+                    task_id, temporary_index_path=str(candidate_path)
+                )
+            else:
+                assert snapshot is not None and candidate_path is not None
+                self.zfs.ensure_hold(snapshot.full_name)
+                self._update_task(
+                    task_id,
+                    status=TaskStatus.RUNNING,
+                    phase="PROCESSING",
+                    finished_at_ns=None,
+                    error_code=None,
+                    error_message=None,
+                    temporary_index_path=str(candidate_path),
+                )
+                root = self.zfs.snapshot_mount_path(
+                    snapshot.name,
+                    subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
+                )
+                self._report(
+                    "PROCESSING",
+                    message=f"resuming backup from {candidate_path.name}",
+                    force=True,
+                )
             self.current_snapshot_root = os.fsencode(root)
 
-            candidate_path = self.database.path.parent / (
-                f".candidate-{task_id}.db"
-            )
-            self.database.backup_to(candidate_path)
-            candidate_db = Database(candidate_path)
+            candidate_db = Database(candidate_path, create=resume is None)
             candidate_index = IndexStore(candidate_db, self.repo_id)
+            if resume is not None:
+                candidate_index.ensure_content_identity_index()
+                self._ensure_scan_checkpoint(candidate_db)
+                self._scan_batch = []
+            else:
+                self._create_scan_checkpoint(candidate_db, task_id)
             previous = candidate_index.latest_snapshot()
             old_view = (
                 {entry.path: entry.version for entry in candidate_index.view_entries(previous.snapshot_id)}
@@ -412,6 +536,7 @@ class BackupExecutor:
                 else {}
             )
             candidate_index.refresh_files()
+            self._start_checkpoint(candidate_path)
             self._start_uploader()
             scanner = SnapshotScanner(root)
             incremental = (
@@ -443,6 +568,57 @@ class BackupExecutor:
             entries: list[tuple[bytes, str, str | None]] = []
             seen_paths: set[bytes] = set()
             entry_count = 0
+            restored_paths: set[bytes] = set()
+            restored_bytes = 0
+            if resume is not None:
+                for row in self._load_scan_checkpoint(candidate_db, task_id):
+                    path = bytes(row["relative_path"])
+                    content_id = row["content_id"]
+                    if row["entry_type"] == "FILE" and content_id:
+                        content = candidate_index.get_content(content_id)
+                        if content is None or not self._content_complete(
+                            candidate_index, content
+                        ):
+                            continue
+                        restored_bytes += int(content.encrypted_size)
+                    version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
+                    version = EntryVersion(
+                        entry_version_id=version_id,
+                        path_id=candidate_index.get_or_create_path(path),
+                        entry_type=row["entry_type"],
+                        content_id=content_id,
+                        link_target=row["link_target"],
+                        mode=int(row["mode"]),
+                        uid=int(row["uid"]),
+                        gid=int(row["gid"]),
+                        acl_type=row["acl_type"],
+                        acl_blob=row["acl_blob"],
+                        birthtime_ns=row["birthtime_ns"],
+                        mtime_ns=row["mtime_ns"],
+                        ctime_ns=row["ctime_ns"],
+                        inode=row["inode"],
+                        nlink=row["nlink"],
+                    )
+                    old = old_view.get(path)
+                    unchanged = old is not None and _same_entry(old, version)
+                    if not unchanged:
+                        versions.append(version)
+                        entries.append((path, "UPSERT", version_id))
+                    seen_paths.add(path)
+                    restored_paths.add(path)
+                    entry_count += 1
+                    self.files += 1 if row["entry_type"] == "FILE" else 0
+                if restored_paths:
+                    scan_iterator = (
+                        item for item in scan_iterator if item.path not in restored_paths
+                    )
+                    scan_total = max(0, scan_total - len(restored_paths))
+                    self._stages.update(
+                        "SCAN_HASH",
+                        add=restored_bytes,
+                        message=f"{entry_count} 项（已恢复）",
+                    )
+            base_count = entry_count
             self._start_pipeline(scan_iterator, scan_total=scan_total)
             self._update_task(task_id, phase="PROCESSING")
             # Streaming pipeline: scanning, hashing, packing and uploading run
@@ -451,12 +627,16 @@ class BackupExecutor:
                 self._wait_if_paused()
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     raise OperationCancelled("backup cancelled")
-                entry_count = number
+                entry_count = base_count + number
                 self.files += 1 if item.entry_type == "FILE" else 0
                 seen_paths.add(item.path)
                 old = old_view.get(item.path)
                 content_id = self._content_for_prepared(
                     candidate_index, item, old, prepared
+                )
+                self._queue_scan_checkpoint(
+                    candidate_db,
+                    self._scan_checkpoint_row(task_id, item, content_id, prepared),
                 )
                 version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
                 version = EntryVersion(
@@ -482,6 +662,7 @@ class BackupExecutor:
                     entries.append((item.path, "UPSERT", version_id))
                 if number % 200 == 0:
                     self._report("PROCESSING", message=f"{number} entries")
+            self._flush_scan_checkpoint(candidate_db)
             self._stop_pipeline()
             if scanner.errors:
                 raise AppError(
@@ -515,6 +696,8 @@ class BackupExecutor:
                 entries,
             )
             candidate_index.refresh_files()
+            self._flush_scan_checkpoint(candidate_db)
+            self._clear_scan_checkpoint(candidate_db, task_id)
             self._wait_if_paused()
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise OperationCancelled("backup cancelled")
@@ -573,6 +756,7 @@ class BackupExecutor:
                 phase="COMPLETED",
                 status=TaskStatus.COMPLETED,
                 finished_at_ns=utc_now_ns(),
+                temporary_index_path=None,
             )
             self._report(
                 "COMPLETED",
@@ -599,36 +783,42 @@ class BackupExecutor:
             cancelled = isinstance(exc, OperationCancelled) or (
                 getattr(exc, "code", "") == "CANCELLED"
             )
+            interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
+            resumable = interrupted or rate_limited or publish_started
+            discard_checkpoint = not resumable
+            status = (
+                TaskStatus.ABANDONED if interrupted or publish_started
+                else TaskStatus.BLOCKED if rate_limited
+                else TaskStatus.CANCELLED if cancelled
+                else TaskStatus.FAILED
+            )
+            phase = (
+                "ABANDONED" if interrupted or publish_started
+                else "WAITING_RATE_LIMIT" if rate_limited
+                else "CANCELLED" if cancelled
+                else "FAILED"
+            )
             with contextlib.suppress(Exception):
                 self._update_task(
                     task_id,
-                    phase=(
-                        "WAITING_RATE_LIMIT" if rate_limited
-                        else "CANCELLED" if cancelled else "FAILED"
-                    ),
-                    status=(
-                        TaskStatus.BLOCKED if rate_limited
-                        else TaskStatus.CANCELLED if cancelled else TaskStatus.FAILED
-                    ),
+                    phase=phase,
+                    status=status,
                     finished_at_ns=utc_now_ns(),
                     error_code=getattr(exc, "code", "BACKUP_FAILED"),
                     error_message=message[:2000],
+                    temporary_index_path=(
+                        None if discard_checkpoint else str(candidate_path)
+                    ),
                 )
             self._stages.fail(message)
             self._report(
-                "WAITING_RATE_LIMIT" if rate_limited else
-                "CANCELLED" if cancelled else "FAILED",
+                phase,
                 message=message,
                 force=True,
             )
             self._stop_uploader()
-            if not publish_started and not rate_limited:
+            if discard_checkpoint and snapshot is not None:
                 self._delete_uploaded_objects()
-            if (
-                snapshot is not None
-                and not publish_started
-                and not rate_limited
-            ):
                 with contextlib.suppress(Exception):
                     self.zfs.cleanup_snapshot(snapshot, expected_guid=snapshot.guid)
             raise
@@ -638,7 +828,11 @@ class BackupExecutor:
             if candidate_db is not None:
                 with contextlib.suppress(Exception):
                     candidate_db.close()
-            if candidate_path is not None and candidate_path.exists():
+            if (
+                discard_checkpoint
+                and candidate_path is not None
+                and candidate_path.exists()
+            ):
                 with contextlib.suppress(OSError):
                     candidate_path.unlink()
 
@@ -681,6 +875,25 @@ class BackupExecutor:
             segments=segments,
         )
 
+    def _content_complete(self, index: IndexStore, content: FileContent) -> bool:
+        segments = index.segments_for_content(content.content_id)
+        if not segments:
+            return False
+        offset = 0
+        for number, segment in enumerate(segments):
+            if segment.segment_no != number or segment.file_cipher_offset != offset:
+                return False
+            offset += segment.segment_length
+        return offset == int(content.encrypted_size)
+
+    def _reuse_expected_bytes(self, cipher_size: int) -> None:
+        with self._expected_lock:
+            self._expected_upload_bytes = max(
+                0, self._expected_upload_bytes - cipher_size
+            )
+        if self._scan_complete:
+            self._sync_upload_total()
+
     def _content_for_prepared(
         self,
         index: IndexStore,
@@ -708,13 +921,24 @@ class BackupExecutor:
                 and existing.plaintext_blake3 == fingerprint.blake3
             ):
                 self.reused_contents += 1
-                with self._expected_lock:
-                    self._expected_upload_bytes = max(
-                        0, self._expected_upload_bytes - prepared.cipher_size
-                    )
-                if self._scan_complete:
-                    self._sync_upload_total()
+                self._reuse_expected_bytes(prepared.cipher_size)
                 return old.content_id
+        # A checkpointed candidate index can already hold a fully uploaded
+        # content whose entry version was not committed before interruption.
+        resumable = index.find_content_by_identity(
+            fingerprint.size, fingerprint.sha1, fingerprint.blake3
+        )
+        if resumable is not None:
+            resumable_objects = {
+                segment.object_id
+                for segment in index.segments_for_content(resumable.content_id)
+            }
+            if not (resumable_objects & self._faulted_objects) and self._content_complete(
+                index, resumable
+            ):
+                self.reused_contents += 1
+                self._reuse_expected_bytes(prepared.cipher_size)
+                return resumable.content_id
         if self.repo_key is None:
             raise ValidationError(
                 "a repository key is required to encrypt new file contents"
@@ -1111,6 +1335,167 @@ class BackupExecutor:
             raise IntegrityError("snapshot root is not set")
         return os.path.join(self.current_snapshot_root, relative_path.lstrip(b"/"))
 
+    def _ensure_scan_checkpoint(self, database: Database) -> None:
+        with database.transaction() as conn:
+            conn.execute(CREATE_SCAN_CURRENT_SQL)
+
+    def _create_scan_checkpoint(self, database: Database, task_id: str) -> None:
+        with database.transaction() as conn:
+            conn.execute(CREATE_SCAN_CURRENT_SQL)
+            conn.execute("DELETE FROM scan_current WHERE task_id = ?", (task_id,))
+        self._scan_batch = []
+
+    def _scan_checkpoint_row(
+        self, task_id: str, item: Any, content_id: str | None, prepared: Any
+    ) -> tuple[Any, ...]:
+        fingerprint = prepared.fingerprint if prepared is not None else None
+        return (
+            task_id,
+            item.path,
+            item.entry_type,
+            content_id,
+            item.link_target,
+            int(item.mode),
+            int(item.uid),
+            int(item.gid),
+            item.acl_type,
+            item.acl_blob,
+            item.birthtime_ns,
+            item.mtime_ns,
+            item.ctime_ns,
+            item.inode,
+            item.nlink,
+            int(item.size),
+            fingerprint.sha1 if fingerprint is not None else None,
+            fingerprint.blake3 if fingerprint is not None else None,
+        )
+
+    def _queue_scan_checkpoint(self, database: Database, row: tuple[Any, ...]) -> None:
+        self._scan_batch.append(row)
+        if len(self._scan_batch) >= 500:
+            self._flush_scan_checkpoint(database)
+
+    def _flush_scan_checkpoint(self, database: Database) -> None:
+        if not self._scan_batch:
+            return
+        rows = self._scan_batch
+        self._scan_batch = []
+        with database.transaction() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO scan_current("
+                "task_id, relative_path, entry_type, content_id, link_target, "
+                "mode, uid, gid, acl_type, acl_blob, birthtime_ns, mtime_ns, "
+                "ctime_ns, inode, nlink, size, plaintext_sha1, plaintext_blake3"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+
+    def _load_scan_checkpoint(
+        self, database: Database, task_id: str
+    ) -> list[Any]:
+        return database.connection.execute(
+            "SELECT task_id, relative_path, entry_type, content_id, link_target, "
+            "mode, uid, gid, acl_type, acl_blob, birthtime_ns, mtime_ns, "
+            "ctime_ns, inode, nlink, size, plaintext_sha1, plaintext_blake3 "
+            "FROM scan_current WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
+
+    def _clear_scan_checkpoint(self, database: Database, task_id: str) -> None:
+        with database.transaction() as conn:
+            conn.execute("DELETE FROM scan_current WHERE task_id = ?", (task_id,))
+
+    def _start_checkpoint(self, index_path: Path) -> None:
+        if self._checkpoint_queue is not None:
+            return
+        self._checkpoint_queue = queue.Queue()
+        self._checkpoint_db = Database(index_path, create=False)
+        checkpoint_index = IndexStore(self._checkpoint_db, self.repo_id)
+        self._checkpoint_thread = threading.Thread(
+            target=self._checkpoint_worker,
+            args=(checkpoint_index,),
+            name=f"nasb-checkpoint-{self.repo_id[:8]}",
+            daemon=True,
+        )
+        self._checkpoint_thread.start()
+
+    def _checkpoint_worker(self, checkpoint_index: IndexStore) -> None:
+        assert self._checkpoint_queue is not None
+        while True:
+            item = self._checkpoint_queue.get()
+            try:
+                if item is None:
+                    return
+                if self._checkpoint_error is not None:
+                    continue
+                object_id, uploaded, size, sha1, segment_specs = item
+                with checkpoint_index.db.transaction() as conn:
+                    checkpoint_index.upsert_objects(
+                        [
+                            ObjectRecord(
+                                object_id=object_id,
+                                object_kind="DATA",
+                                layout_version=1,
+                                remote_parent_id=uploaded.parent_id,
+                                remote_file_id=uploaded.file_id,
+                                remote_name=uploaded.name,
+                                pick_code=uploaded.pick_code,
+                                ciphertext_size=size,
+                                ciphertext_sha1=sha1,
+                                verified_at_ns=utc_now_ns(),
+                            )
+                        ],
+                        conn=conn,
+                    )
+                    checkpoint_index.insert_content_segments(
+                        [
+                            ContentSegment(
+                                content_id=content_id,
+                                segment_no=segment_no,
+                                object_id=object_id,
+                                file_cipher_offset=file_offset,
+                                object_offset=BLOCK_HEADER_SIZE + block_offset,
+                                segment_length=length,
+                            )
+                            for (
+                                content_id,
+                                segment_no,
+                                file_offset,
+                                block_offset,
+                                length,
+                            ) in segment_specs
+                        ],
+                        conn=conn,
+                    )
+                with self._result_lock:
+                    self.uploaded_objects += 1
+                    self.bytes_uploaded += size
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the producer
+                if self._checkpoint_error is None:
+                    self._checkpoint_error = exc
+            finally:
+                self._checkpoint_queue.task_done()
+
+    def _stop_checkpoint(self) -> None:
+        queue_ref = self._checkpoint_queue
+        if queue_ref is None:
+            return
+        queue_ref.join()
+        queue_ref.put(None)
+        if self._checkpoint_thread is not None:
+            self._checkpoint_thread.join(timeout=60)
+        if self._checkpoint_db is not None:
+            self._checkpoint_db.close()
+        self._checkpoint_queue = None
+        self._checkpoint_thread = None
+        self._checkpoint_db = None
+        if self._checkpoint_error is not None:
+            raise self._checkpoint_error
+
+    def _raise_checkpoint_error(self) -> None:
+        if self._checkpoint_error is not None:
+            raise self._checkpoint_error
+
     def _start_uploader(self) -> None:
         if self._upload_queue is not None:
             return
@@ -1150,6 +1535,7 @@ class BackupExecutor:
         segment_specs: list[tuple[str, int, int, int, int]],
     ) -> None:
         self._raise_upload_error()
+        self._raise_checkpoint_error()
         if self._upload_queue is None:
             raise IntegrityError("uploader was not started")
         block = LogicalBlockSource(members)
@@ -1228,9 +1614,12 @@ class BackupExecutor:
                     self._uploaded_remote.append(
                         (uploaded.parent_id, uploaded.file_id)
                     )
-                    self._upload_results.append(
-                        (object_id, uploaded, size, sha1, segment_specs)
-                    )
+                assert self._checkpoint_queue is not None
+                self._checkpoint_queue.put(
+                    (object_id, uploaded, size, sha1, segment_specs)
+                )
+                if self.fault_hook is not None:
+                    self.fault_hook("after_upload_object")
             except BaseException as exc:  # noqa: BLE001 - surfaced to producer
                 if self._upload_error is None:
                     self._upload_error = exc
@@ -1240,52 +1629,15 @@ class BackupExecutor:
     def _drain_uploads(self, index: IndexStore) -> None:
         if self._upload_queue is None:
             return
-        self._upload_queue.join()
-        self._upload_queue.close()
-        for thread in self._upload_workers:
-            thread.join(timeout=60)
-        self._stages.finish("UPLOAD")
-        self._report("PROCESSING", force=True)
         try:
+            self._upload_queue.join()
+            self._upload_queue.close()
+            for thread in self._upload_workers:
+                thread.join(timeout=60)
+            self._stop_checkpoint()
+            self._stages.finish("UPLOAD")
+            self._report("PROCESSING", force=True)
             self._raise_upload_error()
-            for object_id, uploaded, size, sha1, segment_specs in self._upload_results:
-                index.upsert_objects(
-                    [
-                        ObjectRecord(
-                            object_id=object_id,
-                            object_kind="DATA",
-                            layout_version=1,
-                            remote_parent_id=uploaded.parent_id,
-                            remote_file_id=uploaded.file_id,
-                            remote_name=uploaded.name,
-                            pick_code=uploaded.pick_code,
-                            ciphertext_size=size,
-                            ciphertext_sha1=sha1,
-                            verified_at_ns=utc_now_ns(),
-                        )
-                    ]
-                )
-                index.insert_content_segments(
-                    [
-                        ContentSegment(
-                            content_id=content_id,
-                            segment_no=segment_no,
-                            object_id=object_id,
-                            file_cipher_offset=file_offset,
-                            object_offset=BLOCK_HEADER_SIZE + block_offset,
-                            segment_length=length,
-                        )
-                        for (
-                            content_id,
-                            segment_no,
-                            file_offset,
-                            block_offset,
-                            length,
-                        ) in segment_specs
-                    ]
-                )
-                self.uploaded_objects += 1
-                self.bytes_uploaded += size
         finally:
             self._close_sources()
 
@@ -1301,6 +1653,8 @@ class BackupExecutor:
             self._upload_queue.close()
         for thread in self._upload_workers:
             thread.join(timeout=60)
+        with contextlib.suppress(Exception):
+            self._stop_checkpoint()
         self._close_sources()
         self._upload_workers = []
         self._upload_queue = None

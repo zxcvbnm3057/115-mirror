@@ -680,6 +680,32 @@ class IndexStore:
             flush()
         return upserted
 
+    def ensure_content_identity_index(self) -> None:
+        """Create the resume lookup index on an existing candidate database."""
+        with self._write_conn(None) as c:
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_contents_identity "
+                "ON file_contents(plaintext_size, plaintext_sha1, plaintext_blake3)"
+            )
+
+    def find_content_by_identity(
+        self,
+        plaintext_size: int,
+        plaintext_sha1: str,
+        plaintext_blake3: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> FileContent | None:
+        row = self._conn(conn).execute(
+            "SELECT content_id, plaintext_size, plaintext_sha1, plaintext_blake3, "
+            "encrypted_size, crypto_format_version, encrypted_header "
+            "FROM file_contents WHERE plaintext_size = ? "
+            "AND plaintext_sha1 = ? AND plaintext_blake3 = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (int(plaintext_size), plaintext_sha1, plaintext_blake3),
+        ).fetchone()
+        return _file_content(row) if row is not None else None
+
     def get_content(
         self, content_id: str, *, conn: sqlite3.Connection | None = None
     ) -> FileContent | None:
