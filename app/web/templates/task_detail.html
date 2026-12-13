@@ -2,12 +2,17 @@
 {% import "ui_labels.html" as ui %}
 {% block title %}{{ record.name }} · 备份任务{% endblock %}
 {% block content %}
+{% set last_task = ledger_tasks[0] if ledger_tasks else none %}
+{% set resumable = last_task and last_task.status == 'ABANDONED' and last_task.temporary_index_path %}
 <div class="page-head">
   <div><h1>{{ record.name }} {{ ui.status(record.status) }}</h1>
     <p class="muted"><code>{{ record.dataset }}</code>{% if record.source_subdir %} / {{ record.source_subdir }}{% endif %} → 115 <code>{{ record.remote_root_id }}</code></p></div>
   <a class="button" href="/tasks">返回列表</a>
 </div>
-{% if job %}<div class="flash ok">当前任务：{{ ui.label(job.kind, ui.kinds) }} · {{ ui.phase(job.phase) }} · {{ job.message }}</div>{% endif %}
+{% if job %}<div class="flash ok">当前任务：{{ ui.label(job.kind, ui.kinds) }} · {{ ui.phase(job.phase) }} · {{ job.message }}{% if job.metrics.get('resumed') %} <span class="badge info">续传</span>{% endif %}</div>{% endif %}
+{% if not job and resumable %}
+<div class="flash warn">上次备份已中断，检查点仍然保留。点击“继续上次备份”开始续传；运行状态页出现带“续传”标记的备份任务后，才表示续传真正开始。</div>
+{% endif %}
 
 <div class="stat-grid">
   <div class="stat"><span>逻辑快照</span><strong>{{ stats.snapshot_count }}</strong></div>
@@ -24,7 +29,11 @@
     <h2>任务操作</h2>
     <div class="button-row">
       {% if record.status == 'ACTIVE' %}
-      <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">立即备份</button></form>
+        {% if not job and resumable %}
+        <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">继续上次备份</button></form>
+        {% else %}
+        <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">立即备份</button></form>
+        {% endif %}
       <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="disable"><button class="button" type="submit">禁用任务</button></form>
       {% elif record.status == 'DISABLED' %}
       <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="enable"><button class="button" type="submit">启用任务</button></form>

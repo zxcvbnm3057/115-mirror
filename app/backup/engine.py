@@ -252,6 +252,7 @@ class BackupExecutor:
         self._expected_lock = threading.Lock()
         self._scan_batch: list[tuple[Any, ...]] = []
         self._resume_lookup_enabled = False
+        self._resumed = False
         self._pack_cpu = 1
         self._pack_executor: ThreadPoolExecutor | None = None
         self._last_progress_emit = 0.0
@@ -293,6 +294,7 @@ class BackupExecutor:
             "stages": stages,
             "scan_complete": self._scan_complete,
             "expected_upload_bytes": self._expected_upload_bytes,
+            "resumed": self._resumed,
         }
         try:
             self.progress(phase, done, total, message, metrics=metrics)
@@ -464,9 +466,19 @@ class BackupExecutor:
         service.preflight_publish()
 
     def _run_locked(self, resume: _ResumeState | None = None) -> BackupOutcome:
+        self._resumed = resume is not None
         resume_task = resume.task if resume is not None else None
         task_id = resume_task.task_id if resume_task is not None else uuid.uuid4().hex[:16]
         started = resume_task.started_at_ns if resume_task is not None else utc_now_ns()
+        self._report(
+            "PROCESSING",
+            message=(
+                f"resuming interrupted backup {task_id}"
+                if resume_task is not None
+                else "starting backup"
+            ),
+            force=True,
+        )
         if resume_task is None:
             self.ledger.create_task(
                 TaskRecord(

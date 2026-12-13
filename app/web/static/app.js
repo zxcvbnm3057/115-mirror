@@ -477,6 +477,7 @@
         return `<tr><td><code class="tiny">${esc(job.job_id)}</code></td><td>${esc(job.repo_id)}</td>` +
           `<td>${esc(label(job.kind, kinds))}</td>` +
           `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span>` +
+          (job.metrics && job.metrics.resumed ? ` <span class="badge info">续传</span>` : "") +
           (job.error ? `<div class="job-error small" title="${esc(job.error)}">${esc(job.error)}</div>` : "") +
           `</td>` +
           `<td>${stageCell(job)}</td><td class="small">${rateCell(job)}</td>` +

@@ -405,6 +405,14 @@ def api_repo_status(request: Request, repo_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _reconcile_stale_tasks(ctx: AppContext, handle: Any, repo_id: str) -> None:
+    """Mark interrupted ledger tasks ABANDONED once no live job owns the repo."""
+    if ctx.job_for_repo(repo_id) is not None:
+        return
+    with contextlib.suppress(Exception):
+        handle.ledger.interrupt_running_tasks()
+
+
 @router.get("/tasks", response_class=HTMLResponse)
 def tasks_page(request: Request):
     ctx = context(request)
@@ -413,6 +421,7 @@ def tasks_page(request: Request):
         row: dict[str, Any] = {"record": record, "error": "", "snapshots": 0, "last_task": None, "remote_points": 0}
         try:
             handle = ctx.open_repo(record.repo_id)
+            _reconcile_stale_tasks(ctx, handle, record.repo_id)
             row["snapshots"] = handle.index.stats().snapshot_count
             recent = handle.ledger.list_tasks(limit=1)
             row["last_task"] = recent[0] if recent else None
@@ -762,6 +771,8 @@ def task_detail(request: Request, repo_id: str):
     ctx = context(request)
     record = ctx.registry.get(repo_id)
     handle = ctx.open_repo(repo_id)
+    job = ctx.job_for_repo(repo_id)
+    _reconcile_stale_tasks(ctx, handle, repo_id)
     remote_status = None
     remote_error = ""
     try:
@@ -820,7 +831,7 @@ def task_detail(request: Request, repo_id: str):
         pack_jitter=handle.ledger.get_config(
             "pack_jitter_ratio", legacy_jitter
         ),
-        job=ctx.job_for_repo(repo_id),
+        job=job,
     )
 
 

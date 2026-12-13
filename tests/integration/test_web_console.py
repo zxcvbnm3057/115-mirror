@@ -13,6 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
+from app.database.ledger import TaskRecord
+from app.database.schema import TaskStatus
 from app.errors import RateLimitedError
 from app.web.app import create_app
 from app.web.registry import RepositoryRegistry
@@ -724,3 +726,30 @@ def test_snapshot_tree_downloads_and_key_reveal(web):
     assert payload.json()["key_hex"] == key
     audit = (web["settings"].paths.log_dir / "audit.jsonl").read_text()
     assert "dataset_key.revealed" in audit
+
+
+def test_stale_running_task_marked_abandoned_and_resumable(web):
+    record, db, index, ledger, layout = seed_repo(
+        web["tmp"], web["storage"], web["registry"], repo_id="repo1", task_id="task1"
+    )
+    candidate = web["tmp"] / "candidate.sqlite"
+    candidate.write_bytes(b"checkpoint")
+    ledger.create_task(
+        TaskRecord(
+            task_id="interrupted",
+            task_type="BACKUP",
+            phase="PACKING",
+            status=TaskStatus.RUNNING,
+            temporary_index_path=str(candidate),
+        )
+    )
+    client = web["client"]
+    listed = client.get("/tasks")
+    assert listed.status_code == 200
+    assert "已放弃" in listed.text
+    assert "可续传" in listed.text
+    detail = client.get("/tasks/repo1")
+    assert detail.status_code == 200
+    assert "继续上次备份" in detail.text
+    assert "检查点仍然保留" in detail.text
+    assert ledger.get_task("interrupted").status == TaskStatus.ABANDONED

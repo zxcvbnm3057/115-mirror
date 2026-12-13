@@ -51,7 +51,7 @@
     {% for job in jobs %}
       <tr>
         <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ ui.label(job.kind, ui.kinds) }}</td>
-        <td>{{ ui.status(job.status) }}{% if job.error %}<div class="job-error small" title="{{ job.error }}">{{ job.error }}</div>{% endif %}</td>
+        <td>{{ ui.status(job.status) }}{% if job.metrics.get('resumed') %} <span class="badge info">续传</span>{% endif %}{% if job.error %}<div class="job-error small" title="{{ job.error }}">{{ job.error }}</div>{% endif %}</td>
         <td>
           {% if job.kind == 'backup' %}{{ backup_stages(job) }}
           {% else %}
