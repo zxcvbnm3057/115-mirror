@@ -1161,9 +1161,11 @@ class BackupExecutor:
         cipher_size = prepared.cipher_size
         self._stages.start("PACK")
         target = self._block_target()
+        # Any file that fits in the adaptive target can be packed.  The old
+        # fixed small-file threshold produced one upload object per multi-MB
+        # file and was the main throughput ceiling for mixed-size trees.
         can_pack = (
             self.pack_enabled
-            and cipher_size <= self.small_file_max
             and BLOCK_HEADER_SIZE + cipher_size <= target
         )
         if can_pack:

@@ -116,7 +116,7 @@
       </div>
       <div class="grid2">
         <div class="form-field">
-          <label>合包的小文件大小上限
+          <label>合包目标下限
             <span class="unit-row">
               <input type="number" min="0" name="small_file_max_bytes" value="{{ small_size[0] }}" placeholder="{{ small_size[0] }}" data-hint="{{ small_size[0] }}" aria-describedby="edit-task-pack-help">
               <select name="small_file_max_unit" aria-label="合包大小单位">
@@ -124,7 +124,7 @@
               </select>
             </span>
           </label>
-          <p class="field-help" id="edit-task-pack-help">合包目标上限；实际大小按上传速度与延迟自适应。留空或 0 表示不修改。</p>
+          <p class="field-help" id="edit-task-pack-help">合包目标下限；任何能放进当前目标包的文件都会参与合包。实际大小按上传速度与延迟自适应。留空或 0 表示不修改。</p>
         </div>
         <div class="form-field">
           <label>合包字节浮动比例<input type="number" min="0" max="0.95" step="0.05" name="pack_jitter_ratio" value="{{ '%.2f'|format(pack_jitter) }}" placeholder="{{ '%.2f'|format(pack_jitter) }}" data-hint="{{ '%.2f'|format(pack_jitter) }}"></label>
