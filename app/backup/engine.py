@@ -539,7 +539,11 @@ class BackupExecutor:
                 )
             self.current_snapshot_root = os.fsencode(root)
 
-            candidate_db = Database(candidate_path, create=resume is None)
+            candidate_db = Database(
+                candidate_path,
+                create=resume is None,
+                pragmas={"synchronous": "NORMAL"},
+            )
             candidate_index = IndexStore(candidate_db, self.repo_id)
             if resume is not None:
                 candidate_index.ensure_content_identity_index()
@@ -647,45 +651,53 @@ class BackupExecutor:
             self._update_task(task_id, phase="PROCESSING")
             # Streaming pipeline: scanning, hashing, packing and uploading run
             # concurrently; only this thread mutates the candidate index.
-            for number, (item, prepared) in enumerate(self._iter_prepared(), start=1):
-                self._wait_if_paused()
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise OperationCancelled("backup cancelled")
-                entry_count = base_count + number
-                self.files += 1 if item.entry_type == "FILE" else 0
-                seen_paths.add(item.path)
-                old = old_view.get(item.path)
-                content_id = self._content_for_prepared(
-                    candidate_index, item, old, prepared
+            # Paths are resolved in batches to avoid one SQLite transaction per
+            # file, which was a major packing bottleneck for large trees.
+            processed = 0
+            for batch in self._iter_prepared_batches(512):
+                path_ids = candidate_index.get_or_create_paths(
+                    [item.path for item, _prepared in batch]
                 )
-                self._queue_scan_checkpoint(
-                    candidate_db,
-                    self._scan_checkpoint_row(task_id, item, content_id, prepared),
-                )
-                version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
-                version = EntryVersion(
-                    entry_version_id=version_id,
-                    path_id=candidate_index.get_or_create_path(item.path),
-                    entry_type=item.entry_type,
-                    content_id=content_id,
-                    link_target=item.link_target,
-                    mode=item.mode,
-                    uid=item.uid,
-                    gid=item.gid,
-                    acl_type=item.acl_type,
-                    acl_blob=item.acl_blob,
-                    birthtime_ns=item.birthtime_ns,
-                    mtime_ns=item.mtime_ns,
-                    ctime_ns=item.ctime_ns,
-                    inode=item.inode,
-                    nlink=item.nlink,
-                )
-                unchanged = old is not None and _same_entry(old, version)
-                if not unchanged:
-                    versions.append(version)
-                    entries.append((item.path, "UPSERT", version_id))
-                if number % 200 == 0:
-                    self._report("PROCESSING", message=f"{number} entries")
+                for item, prepared in batch:
+                    self._wait_if_paused()
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        raise OperationCancelled("backup cancelled")
+                    processed += 1
+                    entry_count = base_count + processed
+                    self.files += 1 if item.entry_type == "FILE" else 0
+                    seen_paths.add(item.path)
+                    old = old_view.get(item.path)
+                    content_id = self._content_for_prepared(
+                        candidate_index, item, old, prepared
+                    )
+                    self._queue_scan_checkpoint(
+                        candidate_db,
+                        self._scan_checkpoint_row(task_id, item, content_id, prepared),
+                    )
+                    version_id = f"{snapshot_id}:{uuid.uuid4().hex[:12]}"
+                    version = EntryVersion(
+                        entry_version_id=version_id,
+                        path_id=path_ids[item.path],
+                        entry_type=item.entry_type,
+                        content_id=content_id,
+                        link_target=item.link_target,
+                        mode=item.mode,
+                        uid=item.uid,
+                        gid=item.gid,
+                        acl_type=item.acl_type,
+                        acl_blob=item.acl_blob,
+                        birthtime_ns=item.birthtime_ns,
+                        mtime_ns=item.mtime_ns,
+                        ctime_ns=item.ctime_ns,
+                        inode=item.inode,
+                        nlink=item.nlink,
+                    )
+                    unchanged = old is not None and _same_entry(old, version)
+                    if not unchanged:
+                        versions.append(version)
+                        entries.append((item.path, "UPSERT", version_id))
+                    if processed % 200 == 0:
+                        self._report("PROCESSING", message=f"{processed} entries")
             self._flush_scan_checkpoint(candidate_db)
             self._stop_pipeline()
             if scanner.errors:
@@ -1036,7 +1048,6 @@ class BackupExecutor:
             fingerprint=fingerprint,
             segments=prepared.segments,
         )
-        self._stage("PACK", add=cipher_size)
         return content_id
 
     def _upload_file_content(
@@ -1065,12 +1076,16 @@ class BackupExecutor:
             crypto_format_version=1,
             encrypted_header=header,
         )
+        # Persist the content row once; split blocks only add object/segments.
+        index.upsert_file_contents([content])
         if not self.split_enabled:
+            self._stage("PACK", add=cipher_size)
             self._enqueue_block(
                 index,
                 members=[BlockMember(source, 0, source.size)],
-                contents=[content],
+                contents=[],
                 segment_specs=[(content_id, 0, 0, 0, source.size)],
+                persist_contents=False,
             )
             return
         offset = 0
@@ -1090,11 +1105,13 @@ class BackupExecutor:
         for segment_no, length in enumerate(lengths):
             if length <= 0 or offset + length > source.size:
                 raise IntegrityError("prepared split segment exceeds file ciphertext")
+            self._stage("PACK", add=length)
             self._enqueue_block(
                 index,
                 members=[BlockMember(source, offset, length, offset)],
-                contents=[content],
+                contents=[],
                 segment_specs=[(content_id, segment_no, offset, 0, length)],
+                persist_contents=False,
             )
             offset += length
         if offset != source.size:
@@ -1237,14 +1254,23 @@ class BackupExecutor:
                 with gate:
                     return self._prepare_pending_member(member)
 
-            prepared = list(self._pack_executor.map(prepare, members))
+            prepared = []
+            chunk_size = max(16, min(128, len(members)))
+            for start in range(0, len(members), chunk_size):
+                chunk = members[start : start + chunk_size]
+                prepared.extend(self._pack_executor.map(prepare, chunk))
+                self._stages.update(
+                    "PACK",
+                    message=f"整理 {len(prepared)}/{len(members)} 项",
+                )
+                self._report("PROCESSING", force=True)
         else:
             prepared = [self._prepare_pending_member(member) for member in members]
         block_members = []
         contents = []
         segment_specs = []
         block_offset = 0
-        for member, (source, block_member, content) in zip(members, prepared):
+        for member, (source, block_member, content) in zip(members, prepared, strict=True):
             self._open_sources.append(source)
             block_members.append(block_member)
             contents.append(content)
@@ -1356,6 +1382,16 @@ class BackupExecutor:
                     raise self._pipeline_error
                 return
             yield payload
+
+    def _iter_prepared_batches(self, size: int):
+        batch = []
+        for payload in self._iter_prepared():
+            batch.append(payload)
+            if len(batch) >= size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
 
     def _stop_pipeline(self) -> None:
         self._pipeline_stop.set()
@@ -1470,7 +1506,9 @@ class BackupExecutor:
         if self._checkpoint_queue is not None:
             return
         self._checkpoint_queue = queue.Queue()
-        self._checkpoint_db = Database(index_path, create=False)
+        self._checkpoint_db = Database(
+            index_path, create=False, pragmas={"synchronous": "NORMAL"}
+        )
         checkpoint_index = IndexStore(self._checkpoint_db, self.repo_id)
         self._checkpoint_thread = threading.Thread(
             target=self._checkpoint_worker,
@@ -1594,6 +1632,7 @@ class BackupExecutor:
         members: list[BlockMember],
         contents: list[FileContent],
         segment_specs: list[tuple[str, int, int, int, int]],
+        persist_contents: bool = True,
     ) -> None:
         self._raise_upload_error()
         self._raise_checkpoint_error()
@@ -1606,11 +1645,20 @@ class BackupExecutor:
         # Content metadata is written by the producer; object/segment rows are
         # written after the uploader has verified the object so the candidate
         # index never references an unverified object.
-        index.upsert_file_contents(contents)
+        if persist_contents and contents:
+            index.upsert_file_contents(contents)
         job = (block, object_id, segment_specs)
-        # A full byte budget blocks the packer; scanning/hashing keeps running
-        # until the prepared metadata queue itself reaches its memory cap.
+        # A full byte budget blocks the packer; show that explicitly so the
+        # stage does not look frozen while uploads drain.
+        self._stages.update("PACK", message="等待上传缓冲")
+        self._report("PROCESSING", force=True)
         self._upload_queue.put(job, block.size)
+        self._stages.update(
+            "PACK",
+            message=(
+                f"目标包大小 {self._block_size.target_bytes / (1024 * 1024):.1f} MiB"
+            ),
+        )
         self._report("PROCESSING")
 
     def _upload_worker(self) -> None:
