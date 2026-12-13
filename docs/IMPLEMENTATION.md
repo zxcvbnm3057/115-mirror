@@ -10,6 +10,7 @@
 | 密钥 | [`app/crypto/keys.py`](../app/crypto/keys.py)、[`app/web/runtime.py`](../app/web/runtime.py) | 密钥格式校验和本地密封存储 |
 | 115 | [`app/cloud115/`](../app/cloud115/) | OAuth、分页、下载、上传、OSS 与请求调度；原始接口文本见[接口资料](reference/115/) |
 | Web 和 CLI | [`app/web/routes.py`](../app/web/routes.py)、[`app/cli.py`](../app/cli.py) | 管理页面、任务/维护命令及零状态恢复入口 |
+| Home Assistant | [`homeassistant/`](../homeassistant/README.md) | 只读监控 custom component、实体和告警卡片示例 |
 | 直连容器 | [`docker-compose.yml`](../docker-compose.yml)、[`Dockerfile`](../Dockerfile) | 构建应用镜像、直通 ZFS 设备、挂载数据目录 |
 
 现场部署参数集中在 [Compose](../docker-compose.yml)。构建镜像时，[应用默认配置](../config/config.example.toml)写入 `/config/config.toml`。常用运维命令和执行位置见[部署](DEPLOYMENT.md)，测试记录见[边界测试](BOUNDARY_TESTS.md)。

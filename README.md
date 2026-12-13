@@ -11,6 +11,7 @@
 | [实现](docs/IMPLEMENTATION.md) | 代码模块、配置与命令入口、115 接口参考 |
 | [部署](docs/DEPLOYMENT.md) | 宿主准备、配置、启动、恢复和维护操作 |
 | [边界测试](docs/BOUNDARY_TESTS.md) | 回归用例、已验证范围和真机验收清单 |
+| [Home Assistant](homeassistant/README.md) | 只读监控集成、实体说明和告警卡片示例 |
 
 ## 快速上手
 
@@ -19,3 +20,7 @@
 3. 在“新建备份任务”页选择 ZFS 数据集并配置一次随机 256 位密钥（离线保存），使用独立的 115 根文件夹创建任务；删除任务时本机保存的密钥会同步删除。首次备份后，在独立恢复卷试恢复并核对文件。
 
 灾难恢复只需要**原 dataset 密钥、115 访问权限和远端根文件夹 ID**，不依赖原本的本地 SQLite 或额外恢复口令。操作命令见[部署指南](docs/DEPLOYMENT.md#4-密钥恢复与-gc)。
+
+## Home Assistant 监控
+
+仓库提供 Home Assistant 自定义集成 `nasbackup_monitor`，按 `urlbase` + Bearer Token 轮询只读接口 `/api/monitor`，为每个同步任务创建状态实体，并提供离线、失败任务和 115 冷却告警卡片示例。安装方式见 [homeassistant/README.md](homeassistant/README.md)。

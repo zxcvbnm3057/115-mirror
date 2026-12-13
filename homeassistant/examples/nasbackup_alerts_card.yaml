@@ -1,0 +1,75 @@
+# NAS 115 Backup 告警卡片
+#
+# 依赖 HACS 前端卡片：
+#   - custom:auto-entities
+#   - custom:mushroom-template-card (Mushroom)
+#
+# 将本文件内容粘贴到 Lovelace 的“手动”卡片编辑器中。
+# 如果集成里的实体被重命名，请同步修改下面的 entity_id。
+
+type: vertical-stack
+cards:
+  # 监控 API 不可达：容器停止、网络中断或 Token 被轮换。
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.nasbackup_monitor_online
+        state: "off"
+    card:
+      type: custom:mushroom-template-card
+      primary: NAS 115 Backup 离线
+      secondary: >-
+        {{ state_attr('binary_sensor.nasbackup_monitor_online', 'monitor_error')
+        or '监控 API 不可达 · 请检查容器和网络' }}
+      icon: mdi:server-network-off
+      icon_color: red
+      layout: horizontal
+      fill_container: true
+      tap_action:
+        action: none
+
+  # 115 账号进入请求冷却：继续高频请求可能触发更长限流。
+  - type: conditional
+    conditions:
+      - condition: numeric_state
+        entity: sensor.nasbackup_115_cooldown
+        above: 0
+    card:
+      type: custom:mushroom-template-card
+      primary: 115 请求冷却中
+      secondary: >-
+        剩余 {{ (states('sensor.nasbackup_115_cooldown') | float(0)) | round(0) }} 秒 ·
+        账号请求受限
+      icon: mdi:timer-sand
+      icon_color: orange
+      layout: horizontal
+      fill_container: true
+      tap_action:
+        action: none
+
+  # 每个备份任务是一个 sensor；状态为 FAILED 时自动出现一张告警卡。
+  - type: custom:auto-entities
+    card:
+      type: vertical-stack
+    card_param: cards
+    show_empty: false
+    filter:
+      include:
+        - entity_id: sensor.nasbackup_task_*
+          state: FAILED
+          options:
+            type: custom:mushroom-template-card
+            primary: >-
+              备份失败 · {{ state_attr(entity, 'task_name') or
+              (state_attr(entity, 'friendly_name') | replace('NasBackup Task ', '')) }}
+            secondary: >-
+              {%- if state_attr(entity, 'dataset') %}{{ state_attr(entity, 'dataset') }} · {% endif -%}
+              {{ state_attr(entity, 'last_error') or '任务状态 FAILED' }}
+              {%- if state_attr(entity, 'last_backup_at') %} · 上次成功
+              {{ as_timestamp(state_attr(entity, 'last_backup_at')) | timestamp_custom('%m-%d %H:%M') }}{% endif %}
+            icon: mdi:cloud-alert
+            icon_color: red
+            layout: horizontal
+            fill_container: true
+            tap_action:
+              action: none

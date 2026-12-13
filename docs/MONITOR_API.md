@@ -89,3 +89,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://192.168.137.70:8787/api/monitor
 - 115 状态：`cloud_115.quota` 来自后台 30 秒配额缓存，`requests.cooldown_remaining_seconds` 是当前账号冷却；**不要高频请求触发额外 115 调用**，本接口不会主动访问 115。
 - 外部 UI 用 `repo_id` 关联 `jobs` 与 `tasks`；`tasks[].remote` 是本地已提交记录，不代表 115 实时状态。
 - 历史完成记录：用 `jobs`（内存最近 100 条）或 `/alerts` 页面/告警 JSONL；本接口的 `alerts` 返回最近 20 条。
+
+## Home Assistant
+
+仓库内有配套的只读 custom component：`homeassistant/custom_components/nasbackup_monitor`。它使用 `urlbase`（host + port）和 Bearer Token 配置，将 `tasks`、`jobs`、`cloud_115` 映射为实体，并提供基于 `custom:auto-entities` 和 Mushroom 的告警卡片示例。安装和实体说明见 [homeassistant/README.md](../homeassistant/README.md)。

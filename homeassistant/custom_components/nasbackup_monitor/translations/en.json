@@ -1,0 +1,34 @@
+{
+  "config": {
+    "flow_title": "NAS 115 Backup Monitor",
+    "step": {
+      "user": {
+        "title": "Connect to NAS 115 Backup",
+        "description": "Enter the Web console base URL and the read-only monitor token. The token is configured as `web.monitor_token` on the server.",
+        "data": {
+          "urlbase": "Base URL",
+          "token": "Monitor bearer token"
+        }
+      },
+      "reconfigure": {
+        "title": "Update NAS 115 Backup connection",
+        "description": "Change the Web console URL or rotate the monitor token. Leave the token blank to keep its current value.",
+        "data": {
+          "urlbase": "Base URL",
+          "token": "New monitor bearer token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the monitor API. Check the host, port and network.",
+      "invalid_auth": "The monitor token was rejected, or is empty.",
+      "invalid_url": "Enter a valid http(s) host and port.",
+      "monitor_disabled": "The monitor API is disabled on the server. Set web.monitor_token first.",
+      "unknown": "Unexpected error while querying the monitor API."
+    },
+    "abort": {
+      "already_configured": "This monitor endpoint is already configured.",
+      "reconfigure_successful": "The connection was updated."
+    }
+  }
+}
