@@ -46,12 +46,12 @@
 <section class="panel" data-running-poll="1" data-ws-url="/ws/running" data-timezone="{{ display_timezone }}" data-job-statuses='{{ ui.statuses | tojson }}' data-job-kinds='{{ ui.kinds | tojson }}' data-job-phases='{{ ui.phases | tojson }}'>
   <div class="conn-state" id="running-connection">正在连接实时进度…</div>
   <div class="table-wrap"><table>
-    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>状态</th><th>阶段进度</th><th>速率 / 预计剩余</th><th>信息 / 错误</th><th>开始时间</th></tr></thead>
+    <thead><tr><th>任务 ID</th><th>仓库 ID</th><th>任务类型</th><th>状态</th><th>阶段进度</th><th>速率 / 预计剩余</th><th>开始时间</th></tr></thead>
     <tbody id="running-body">
     {% for job in jobs %}
       <tr>
         <td><code class="tiny">{{ job.job_id }}</code></td><td>{{ job.repo_id }}</td><td>{{ ui.label(job.kind, ui.kinds) }}</td>
-        <td>{{ ui.status(job.status) }}</td>
+        <td>{{ ui.status(job.status) }}{% if job.error %}<div class="job-error small" title="{{ job.error }}">{{ job.error }}</div>{% endif %}</td>
         <td>
           {% if job.kind == 'backup' %}{{ backup_stages(job) }}
           {% else %}
@@ -73,9 +73,9 @@
           {% elif job.kind == 'backup' %}<span class="muted">预计剩余 计算中</span>
           {% else %}—{% endif %}
         </td>
-        <td class="small">{{ job.error or job.message }}</td><td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
+        <td class="small">{{ job.started_at | dtformat(ns=False) }}</td>
       </tr>
-    {% else %}<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="7" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>

@@ -1,25 +1,9 @@
 {% extends "base.html" %}
 {% import "ui_labels.html" as ui %}
 {% block title %}浏览快照 · NAS 115 Backup{% endblock %}
-{% macro tree_nodes(nodes, open_paths, repo_id, snapshot_id) %}
-<ul class="dir-tree">
-  {% for node in nodes %}
-  <li>
-    {% if node.children %}
-    <details {% if node.path in open_paths %}open{% endif %}>
-      <summary><a href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ node.path | urlquote }}">{{ node.name }}</a></summary>
-      {{ tree_nodes(node.children, open_paths, repo_id, snapshot_id) }}
-    </details>
-    {% else %}
-    <a class="tree-leaf" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ node.path | urlquote }}">{{ node.name }}</a>
-    {% endif %}
-  </li>
-  {% endfor %}
-</ul>
-{% endmacro %}
 {% block content %}
 <div class="page-head">
-  <div><h1>浏览快照</h1><p class="muted">左侧目录树逐级展开；右侧显示当前目录内容，未变化的文件从父快照沿用。</p></div>
+  <div><h1>浏览快照</h1><p class="muted">展开目录树浏览文件；文件可直接下载，目录可打包为 ZIP 下载。</p></div>
   <div class="button-row">
     <a class="button" href="/snapshots/{{ repo_id }}/compare">比较快照</a>
     <a class="button" href="/snapshots?repo={{ repo_id }}">返回快照列表</a>
@@ -31,45 +15,39 @@
       {% for s in snapshots %}<option value="{{ s.snapshot_id }}" {% if s.snapshot_id == snapshot_id %}selected{% endif %}>#{{ s.commit_order }} · {{ s.source_created_at_ns | dtformat }} · {{ ui.label(s.snapshot_type, ui.sources) }}</option>{% endfor %}
     </select>
   </label>
-  <label class="grow">路径<input name="path" value="{{ path }}" placeholder="/目录"></label>
   <label class="grow">搜索<input name="q" value="{{ query }}" placeholder="文件名片段"></label>
-  <button class="button primary" type="submit">浏览</button>
+  <button class="button primary" type="submit">搜索</button>
 </form>
-<div class="browser-layout">
-  <aside class="panel tree-panel">
-    <h2>目录</h2>
-    <a class="tree-root" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path=/">/</a>
-    {{ tree_nodes(tree.children, open_paths, repo_id, snapshot_id) }}
-  </aside>
-  <section class="panel">
-    <div class="panel-head">
-      <div><h2>当前路径 <code>{{ path }}</code></h2>{% if query %}<p class="muted small">搜索：{{ query }}</p>{% endif %}</div>
-      <span class="muted small">本页 {{ entries | length }} 项</span>
+<section class="panel" data-snapshot-tree data-repo="{{ repo_id }}" data-snapshot="{{ snapshot_id }}" data-path="{{ path }}">
+  <div class="tree-toolbar">
+    <div><h2>快照目录树</h2><p class="muted small" data-tree-status>正在加载目录…</p></div>
+    <div class="button-row">
+      <a class="button tiny" data-tree-download>下载当前目录</a>
+      <button class="button tiny" type="button" data-tree-refresh>刷新</button>
     </div>
-    <div class="table-wrap"><table class="file-table">
-      <thead><tr><th>路径</th><th>类型</th><th>大小</th><th>权限</th><th>所有者</th><th>修改时间</th><th>内容指纹 / 链接</th></tr></thead>
-      <tbody>
-      {% for entry in entries %}
-        {% set content = content_meta.get(entry.version.entry_version_id) %}
-        <tr>
-          <td class="path-cell">{% if entry.version.entry_type == 'DIRECTORY' %}<a href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ entry.path | display_path | urlquote }}">{{ entry.path | display_path }}</a>{% else %}{{ entry.path | display_path }}{% endif %}</td>
-          <td>{{ ui.label(entry.version.entry_type, ui.entries) }}</td>
-          <td>{% if content %}{{ content.plaintext_size | sizeformat }}{% else %}-{% endif %}</td>
-          <td><code>{{ entry.version.mode | modeformat }}</code></td>
-          <td>{{ entry.version.uid }}:{{ entry.version.gid }}</td>
-          <td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
-          <td class="tiny">{% if entry.version.link_target is not none %}→ <code>{{ entry.version.link_target | display_path }}</code>{% elif content %}<code>{{ content.plaintext_sha1[:16] }}…</code>{% else %}-{% endif %}</td>
-        </tr>
-      {% else %}
-        <tr><td colspan="7" class="muted">{% if query %}没有匹配的文件。{% else %}此路径下没有条目，请核对快照或路径。{% endif %}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
-    <div class="pager">
-      {% if page > 1 %}<a class="button" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ path | urlquote }}&q={{ query | urlquote }}&page={{ page - 1 }}">← 上一页</a>{% endif %}
-      <span class="muted">第 {{ page }} 页</span>
-      {% if has_more %}<a class="button" href="/snapshots/{{ repo_id }}/browse?snapshot_id={{ snapshot_id }}&path={{ path | urlquote }}&q={{ query | urlquote }}&page={{ page + 1 }}">下一页 →</a>{% endif %}
-    </div>
-  </section>
-</div>
+  </div>
+  <div class="snapshot-tree" data-tree-list></div>
+</section>
+{% if query %}
+<section class="panel">
+  <h2>搜索结果</h2>
+  <div class="table-wrap"><table class="file-table">
+    <thead><tr><th>路径</th><th>类型</th><th>大小</th><th>权限</th><th>修改时间</th><th>内容指纹 / 链接</th><th>下载</th></tr></thead>
+    <tbody>
+    {% for entry in entries %}
+      {% set content = content_meta.get(entry.version.entry_version_id) %}
+      <tr>
+        <td class="path-cell">{{ entry.path | display_path }}</td>
+        <td>{{ ui.label(entry.version.entry_type, ui.entries) }}</td>
+        <td>{% if content %}{{ content.plaintext_size | sizeformat }}{% else %}-{% endif %}</td>
+        <td><code>{{ entry.version.mode | modeformat }}</code></td>
+        <td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
+        <td class="tiny">{% if entry.version.link_target is not none %}→ <code>{{ entry.version.link_target | display_path }}</code>{% elif content %}<code>{{ content.plaintext_sha1[:16] }}…</code>{% else %}-{% endif %}</td>
+        <td>{% if entry.version.entry_type == 'DIRECTORY' %}<a class="button tiny" href="/snapshots/{{ repo_id }}/download?snapshot_id={{ snapshot_id }}&path={{ entry.path | display_path | urlquote }}">ZIP</a>{% elif entry.version.entry_type == 'FILE' %}<a class="button tiny" href="/restore/download?repo={{ repo_id }}&snapshot={{ snapshot_id }}&path={{ entry.path | display_path | urlquote }}">下载</a>{% endif %}</td>
+      </tr>
+    {% else %}<tr><td colspan="7" class="muted">没有匹配的文件。</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
 {% endblock %}

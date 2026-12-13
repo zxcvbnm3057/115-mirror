@@ -60,8 +60,19 @@
   </div>
   {% endif %}
 </section>
+<section class="panel" data-snapshot-tree data-repo="{{ repo }}" data-snapshot="{{ snapshot }}" data-path="{{ path }}">
+  <div class="tree-toolbar">
+    <div><h2>快照文件</h2><p class="muted small" data-tree-status>正在加载目录…</p></div>
+    <div class="button-row">
+      <a class="button tiny" data-tree-download>下载当前目录</a>
+      <button class="button tiny" type="button" data-tree-refresh>刷新</button>
+    </div>
+  </div>
+  <div class="snapshot-tree" data-tree-list></div>
+</section>
+{% if query %}
 <section class="panel">
-  <h2>快照文件</h2>
+  <h2>搜索结果</h2>
   <div class="table-wrap"><table>
     <thead><tr><th>路径</th><th>类型</th><th>内容 ID</th><th>修改时间</th><th>权限</th><th>操作</th></tr></thead>
     <tbody>
@@ -70,12 +81,16 @@
         <td>{{ entry.path | display_path }}</td><td>{{ ui.label(entry.version.entry_type, ui.entries) }}</td>
         <td class="tiny"><code>{{ entry.version.content_id or '-' }}</code></td><td class="small">{{ entry.version.mtime_ns | dtformat }}</td>
         <td><code>{{ entry.version.mode | modeformat }}</code></td>
-        <td>{% if restore_available and entry.version.entry_type == 'FILE' %}<a class="button tiny" href="/restore/download?repo={{ repo }}&snapshot={{ snapshot }}&path={{ entry.path | display_path | urlquote }}">下载</a>{% endif %}</td>
+        <td>
+          {% if entry.version.entry_type == 'DIRECTORY' %}<a class="button tiny" href="/snapshots/{{ repo }}/download?snapshot_id={{ snapshot }}&path={{ entry.path | display_path | urlquote }}">ZIP</a>
+          {% elif restore_available and entry.version.entry_type == 'FILE' %}<a class="button tiny" href="/restore/download?repo={{ repo }}&snapshot={{ snapshot }}&path={{ entry.path | display_path | urlquote }}">下载</a>{% endif %}
+        </td>
       </tr>
-    {% else %}<tr><td colspan="6" class="muted">{% if not snapshots %}此仓库还没有可浏览的快照。{% elif query %}没有匹配的文件，请尝试其他关键词。{% else %}此路径下没有条目，请核对快照或目录。{% endif %}</td></tr>{% endfor %}
+    {% else %}<tr><td colspan="6" class="muted">没有匹配的文件，请尝试其他关键词。</td></tr>{% endfor %}
     </tbody>
   </table></div>
 </section>
+{% endif %}
 {% if history %}
 <section class="panel"><h2>路径历史版本</h2>
   <div class="table-wrap"><table><thead><tr><th>版本</th><th>类型</th><th>权限</th><th>修改时间</th><th>内容 ID</th></tr></thead><tbody>

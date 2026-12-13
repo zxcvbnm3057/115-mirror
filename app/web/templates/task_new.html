@@ -90,6 +90,9 @@
     <label class="check"><input type="checkbox" name="split_enabled" value="yes" {% if f.get('split_enabled', 'yes' if defaults.resources.split_enabled else '') == 'yes' %}checked{% endif %}> 启用大文件分块</label>
     <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes" {% if f.get('pack_small_files_enabled', 'yes' if defaults.resources.pack_small_files_enabled else '') == 'yes' %}checked{% endif %}> 启用小文件合包</label>
   </div>
+  <details class="form-help advanced-settings">
+    <summary><span aria-hidden="true">ⓘ</span> 高级：自定义分片/合包上限（一般无需修改）</summary>
+    <p>留空即完全由最近上传速度与网络延迟自适应。这里的值只作为硬上限和小文件判定阈值。</p>
   <div class="grid2">
     <div class="form-field">
       <label>分片大小上限
@@ -124,6 +127,7 @@
       <p class="field-help" id="new-task-pack-jitter-help">0 表示固定目标大小；0.2 表示每个合包目标在基准大小的 80%–120% 之间随机。</p>
     </div>
   </div>
+  </details>
   <label>备注<textarea name="notes" rows="2">{{ f.get('notes', '') }}</textarea></label>
   <button class="primary" type="submit">创建任务与仓库</button>
 </form>

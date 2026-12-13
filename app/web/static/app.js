@@ -48,6 +48,168 @@
     });
   });
 
+  const initSnapshotTrees = () => {
+    const esc = (value) =>
+      String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      }[ch]));
+    const fmtBytes = (n) => {
+      if (n === null || n === undefined) return "";
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`;
+      if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MiB`;
+      return `${(n / 1073741824).toFixed(1)} GiB`;
+    };
+    document.querySelectorAll("[data-snapshot-tree]").forEach((root) => {
+      const repo = root.dataset.repo || "";
+      const snapshot = root.dataset.snapshot || "";
+      const list = root.querySelector("[data-tree-list]");
+      if (!repo || !snapshot || !list) return;
+      const status = root.querySelector("[data-tree-status]");
+      const download = root.querySelector("[data-tree-download]");
+      const refresh = root.querySelector("[data-tree-refresh]");
+      const pathInput = root.closest("main")?.querySelector('input[name="path"]');
+      const enc = encodeURIComponent;
+      const fileHref = (path) =>
+        `/restore/download?repo=${enc(repo)}&snapshot=${enc(snapshot)}&path=${enc(path)}`;
+      const dirHref = (path) =>
+        `/snapshots/${enc(repo)}/download?snapshot_id=${enc(snapshot)}&path=${enc(path)}`;
+      let currentPath = root.dataset.path || "/";
+      const setPath = (path) => {
+        currentPath = path || "/";
+        root.dataset.path = currentPath;
+        if (download) download.href = dirHref(currentPath);
+        if (pathInput) pathInput.value = currentPath;
+      };
+      const setStatus = (text, error = false) => {
+        if (!status) return;
+        status.textContent = text;
+        status.className = error ? "error-text small" : "muted small";
+      };
+      const makeNode = (item) => {
+        const li = document.createElement("li");
+        if (item.type === "DIRECTORY") {
+          li.className = "tree-dir";
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          const name = document.createElement("span");
+          name.className = "tree-name";
+          name.textContent = `📁 ${item.name}`;
+          const zip = document.createElement("a");
+          zip.className = "button tiny tree-action";
+          zip.textContent = "ZIP";
+          zip.href = dirHref(item.path);
+          summary.append(name, zip);
+          details.append(summary);
+          const children = document.createElement("ul");
+          children.className = "dir-tree";
+          details.append(children);
+          details.addEventListener("toggle", () => {
+            setPath(item.path);
+            if (details.open && children.dataset.loaded !== "1") {
+              children.dataset.loaded = "1";
+              void load(item.path, children);
+            }
+          });
+          li.append(details);
+        } else {
+          li.className = "tree-file";
+          const icon = item.type === "SYMLINK" ? "🔗" : "📄";
+          const name = document.createElement("span");
+          name.className = "tree-name";
+          name.textContent = `${icon} ${item.name}`;
+          const meta = document.createElement("span");
+          meta.className = "tree-meta";
+          meta.textContent = item.type === "SYMLINK"
+            ? `→ ${item.link_target || ""}`
+            : fmtBytes(item.size);
+          const get = document.createElement("a");
+          get.className = "button tiny tree-action";
+          get.textContent = "下载";
+          get.href = fileHref(item.path);
+          li.append(name, meta, get);
+        }
+        return li;
+      };
+      const load = async (path, container) => {
+        setStatus("正在加载目录…");
+        try {
+          const response = await fetch(
+            `/api/snapshots/${enc(repo)}/tree?snapshot_id=${enc(snapshot)}&path=${enc(path)}`,
+            { credentials: "same-origin" }
+          );
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(payload.message || payload.detail || `HTTP ${response.status}`);
+          }
+          container.replaceChildren();
+          const items = payload.items || [];
+          if (!items.length) {
+            const empty = document.createElement("li");
+            empty.className = "muted small";
+            empty.textContent = "空目录";
+            container.append(empty);
+          } else {
+            items.forEach((item) => container.append(makeNode(item)));
+          }
+          setStatus(`共 ${items.length} 项`);
+        } catch (error) {
+          container.replaceChildren();
+          setStatus(`加载失败：${error.message || error}`, true);
+        }
+      };
+      setPath(currentPath);
+      refresh?.addEventListener("click", () => {
+        list.replaceChildren();
+        void load(currentPath, list);
+      });
+      void load(currentPath, list);
+    });
+  };
+
+  initSnapshotTrees();
+
+  document.querySelectorAll("[data-reveal-key]").forEach((button) => {
+    const value = document.getElementById("dataset-key-value");
+    const copy = button.parentElement?.querySelector("[data-copy-key]");
+    let keyHex = "";
+    const render = (hidden) => {
+      if (!value) return;
+      value.textContent = hidden ? "••••••••" : keyHex;
+      value.dataset.hidden = hidden ? "1" : "0";
+      button.textContent = hidden ? "显示" : "隐藏";
+      if (copy) copy.hidden = hidden || !keyHex;
+    };
+    button.addEventListener("click", async () => {
+      if (!keyHex) {
+        const url = new URL(button.dataset.url || "/api/dataset-key", window.location.origin);
+        url.searchParams.set("dataset", button.dataset.dataset || "");
+        try {
+          const response = await fetch(url, { credentials: "same-origin" });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(payload.message || payload.detail || `HTTP ${response.status}`);
+          keyHex = payload.key_hex || "";
+          if (!keyHex) throw new Error("empty key");
+        } catch (error) {
+          value.textContent = `读取失败：${error.message || error}`;
+          value.dataset.hidden = "0";
+          return;
+        }
+      }
+      render(value.dataset.hidden !== "1");
+    });
+    copy?.addEventListener("click", async () => {
+      if (!keyHex) return;
+      try {
+        await navigator.clipboard.writeText(keyHex);
+        copy.textContent = "已复制";
+        window.setTimeout(() => { copy.textContent = "复制"; }, 1200);
+      } catch (error) {
+        window.prompt("复制密钥", keyHex);
+      }
+    });
+  });
+
   const initTaskForm = () => {
     const form = document.getElementById("new-task-form");
     if (!form) return;
@@ -237,7 +399,8 @@
     };
     const stageCell = (job) => {
       if (job.kind !== "backup" || !job.metrics || !job.metrics.stages) {
-        return progressCell(job);
+        return progressCell(job) +
+          `<div class="muted small">${esc(label(job.phase, phases))}</div>`;
       }
       const stages = job.metrics.stages;
       const scanComplete = job.metrics.scan_complete === true;
@@ -305,7 +468,7 @@
     };
     const render = (jobs) => {
       if (!jobs.length) {
-        body.innerHTML = '<tr><td colspan="8" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
+        body.innerHTML = '<tr><td colspan="7" class="muted">当前没有任务记录。备份、恢复或维护任务启动后会在这里显示。</td></tr>';
         return;
       }
       body.innerHTML = jobs.map((job) => {
@@ -313,9 +476,10 @@
         const status = esc(job.status).toLowerCase();
         return `<tr><td><code class="tiny">${esc(job.job_id)}</code></td><td>${esc(job.repo_id)}</td>` +
           `<td>${esc(label(job.kind, kinds))}</td>` +
-          `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span></td>` +
+          `<td><span class="badge ${status}" title="${esc(job.status)}">${esc(label(job.status, statuses))}</span>` +
+          (job.error ? `<div class="job-error small" title="${esc(job.error)}">${esc(job.error)}</div>` : "") +
+          `</td>` +
           `<td>${stageCell(job)}</td><td class="small">${rateCell(job)}</td>` +
-          `<td class="small">${esc(job.error || job.message)}</td>` +
           `<td class="small">${esc(started)}</td></tr>`;
       }).join("");
     };

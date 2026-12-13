@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import re
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -202,7 +204,10 @@ def test_repo_pages_browse_compare_restore(web):
         response = client.get(path)
         assert response.status_code == 200, (path, response.status_code)
     browse = client.get("/snapshots/repo1/browse?snapshot_id=s1")
-    assert browse.status_code == 200 and "a.txt" in browse.text
+    assert browse.status_code == 200 and "data-snapshot-tree" in browse.text
+    tree = client.get("/api/snapshots/repo1/tree?snapshot_id=s1&path=/")
+    assert tree.status_code == 200
+    assert {item["name"] for item in tree.json()["items"]} == {"a.txt", "dir", "link"}
     compare = client.get("/snapshots/repo1/compare?left=s1&right=s2")
     assert compare.status_code == 200
     assert "CONTENT_CHANGED" in compare.text or "CONTENT_CHANGED" in compare.text
@@ -691,3 +696,31 @@ def test_alerts_page_groups_and_defaults_to_attention(web):
     all_page = client.get("/alerts", params={"severity": "all", "range": "all"})
     assert all_page.status_code == 200
     assert "backup completed" in all_page.text.lower()
+
+
+def test_snapshot_tree_downloads_and_key_reveal(web):
+    record, db, index, ledger, layout = seed_repo(
+        web["tmp"], web["storage"], web["registry"], repo_id="repo1", task_id="task1"
+    )
+    client = web["client"]
+    directory = client.get("/snapshots/repo1/download?snapshot_id=s2&path=/dir")
+    assert directory.status_code == 200
+    assert directory.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(directory.content)) as archive:
+        assert "dir/b.txt" in archive.namelist()
+        assert archive.read("dir/b.txt") == b"plaintext:/dir/b.txt"
+    file_redirect = client.get(
+        "/snapshots/repo1/download?snapshot_id=s1&path=/a.txt",
+        follow_redirects=False,
+    )
+    assert file_redirect.status_code == 303
+    assert file_redirect.headers["location"].startswith("/restore/download?")
+
+    runtime = web["app"].state.context.runtime
+    key = "ab" * 32
+    runtime.save_dataset_key("tank/web", key)
+    payload = client.get("/api/dataset-key?dataset=tank/web")
+    assert payload.status_code == 200
+    assert payload.json()["key_hex"] == key
+    audit = (web["settings"].paths.log_dir / "audit.jsonl").read_text()
+    assert "dataset_key.revealed" in audit

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import secrets
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
+import zipfile
 from collections.abc import Iterator
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -16,11 +20,13 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import (
+    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
     StreamingResponse,
 )
+from starlette.background import BackgroundTask
 
 from app import __version__
 from app.cloud115.errors import RemoteNotFoundError
@@ -470,6 +476,71 @@ def task_new_page(request: Request):
         form={},
         **_task_new_context(ctx, request, form={}),
     )
+
+
+@router.get("/api/snapshots/{repo_id}/tree")
+def snapshot_tree_api(
+    request: Request,
+    repo_id: str,
+    snapshot_id: str = "",
+    path: str = "/",
+):
+    ctx = context(request)
+    handle = ctx.open_repo(repo_id)
+    snapshots = handle.index.list_snapshots()
+    ids = {item.snapshot_id for item in snapshots}
+    snapshot_id = snapshot_id or (snapshots[-1].snapshot_id if snapshots else "")
+    if snapshot_id not in ids:
+        raise NotFoundError(
+            f"snapshot not found: repo={repo_id!r}, snapshot_id={snapshot_id!r}"
+        )
+    prefix = normalize_ui_path(path)
+    if not prefix.endswith(b"/"):
+        prefix += b"/"
+    items: list[dict[str, Any]] = []
+    with contextlib.closing(handle.index.view_entries(snapshot_id, prefix=prefix)) as iterator:
+        for entry in iterator:
+            parent = entry.path.rsplit(b"/", 1)[0] + b"/"
+            if parent != prefix:
+                continue
+            content = (
+                handle.index.get_content(entry.version.content_id)
+                if entry.version.content_id
+                else None
+            )
+            items.append(
+                {
+                    "name": display_path_bytes(entry.path.rsplit(b"/", 1)[-1]),
+                    "path": display_path_bytes(entry.path),
+                    "type": entry.version.entry_type,
+                    "size": content.plaintext_size if content is not None else None,
+                    "mtime_ns": entry.version.mtime_ns,
+                    "link_target": (
+                        display_path_bytes(entry.version.link_target)
+                        if entry.version.link_target is not None
+                        else None
+                    ),
+                }
+            )
+    items.sort(key=lambda item: (item["type"] != "DIRECTORY", item["name"].casefold()))
+    return JSONResponse({"repo_id": repo_id, "snapshot_id": snapshot_id, "path": path, "items": items})
+
+
+@router.get("/api/dataset-key")
+def api_dataset_key(request: Request, dataset: str = ""):
+    ctx = context(request)
+    dataset = dataset.strip()
+    if not dataset:
+        raise ValidationError("dataset is required to read its encryption key")
+    key = ctx.runtime.dataset_key(dataset)
+    if key is None:
+        raise NotFoundError(
+            f"no encryption key is configured for dataset {dataset!r}"
+        )
+    ctx.audit.record(
+        "dataset_key.revealed", target=dataset, client_ip=client_ip(request)
+    )
+    return JSONResponse({"dataset": dataset, "key_hex": key.hex()})
 
 
 @router.get("/api/zfs/subdirs")
@@ -1054,66 +1125,20 @@ def snapshot_browse(
     offset = max(0, (int(page) - 1) * limit)
     entries = []
     has_more = False
+    content_meta = {}
     if q.strip():
         entries = handle.index.search_view(
-            snapshot_id, q.strip().encode("utf-8", "surrogateescape"), limit=limit, offset=offset
+            snapshot_id,
+            q.strip().encode("utf-8", "surrogateescape"),
+            limit=limit,
+            offset=offset,
         )
         has_more = len(entries) == limit
-    else:
-        prefix = normalize_ui_path(path)
-        if not prefix.endswith(b"/"):
-            prefix += b"/"
-        # view_entries(prefix) returns the whole subtree; the content pane must
-        # show only direct children so the tree, not the table, controls depth.
-        all_entries = handle.index.view_entries(snapshot_id, prefix=prefix)
-        with contextlib.closing(all_entries):
-            children = [
-                entry for entry in all_entries
-                if entry.path.rsplit(b"/", 1)[0] + b"/" == prefix
-            ]
-        entries = children[offset:offset + limit]
-        has_more = offset + limit < len(children)
-    content_meta = {}
-    for entry in entries:
-        if entry.version.content_id:
-            content = handle.index.get_content(entry.version.content_id)
-            if content is not None:
-                content_meta[entry.version.entry_version_id] = content
-    # Directory-only tree for the left navigation.  Only directories are
-    # materialized; file rows stay in the paginated content table.
-    tree: dict[str, Any] = {"name": "/", "path": "/", "children": []}
-    lookup: dict[str, dict[str, Any]] = {"/": tree}
-    try:
-        all_entries = handle.index.view_entries(snapshot_id)
-        with contextlib.closing(all_entries):
-            dir_paths = sorted(
-                entry.path.decode("utf-8", "backslashreplace")
-                for entry in all_entries
-                if entry.version.entry_type == "DIRECTORY"
-            )
-        for dir_path in dir_paths:
-            if not dir_path or dir_path == "/":
-                continue
-            current = tree
-            prefix = ""
-            for part in [p for p in dir_path.split("/") if p]:
-                prefix += "/" + part
-                node = lookup.get(prefix)
-                if node is None:
-                    node = {"name": part, "path": prefix, "children": []}
-                    lookup[prefix] = node
-                    current["children"].append(node)
-                current = node
-    except Exception:  # noqa: BLE001 - tree is optional; content table still works
-        tree = {"name": "/", "path": "/", "children": []}
-    open_paths = {"/"}
-    prefix = ""
-    path_text = normalize_ui_path(path)
-    if isinstance(path_text, bytes):
-        path_text = path_text.decode("utf-8", "backslashreplace")
-    for part in [p for p in path_text.split("/") if p]:
-        prefix += "/" + part
-        open_paths.add(prefix)
+        for entry in entries:
+            if entry.version.content_id:
+                content = handle.index.get_content(entry.version.content_id)
+                if content is not None:
+                    content_meta[entry.version.entry_version_id] = content
     return render(
         request,
         "snapshot_browse.html",
@@ -1126,8 +1151,6 @@ def snapshot_browse(
         content_meta=content_meta,
         page=int(page),
         has_more=has_more,
-        tree=tree,
-        open_paths=open_paths,
         job=ctx.job_for_repo(repo_id),
     )
 
@@ -1309,12 +1332,6 @@ def restore_page(
                 entries = handle.index.search_view(
                     selected_snapshot, q.strip().encode("utf-8", "surrogateescape")
                 )
-            elif path.strip() and path != "/":
-                entries = handle.index.browse_view(
-                    selected_snapshot, normalize_ui_path(path), limit=200
-                )
-            else:
-                entries = handle.index.browse_view(selected_snapshot, b"/", limit=200)
             if path.strip() and path != "/":
                 history = handle.index.entry_versions_for_path_history(
                     normalize_ui_path(path)
@@ -1387,6 +1404,116 @@ def restore_run(
     return RedirectResponse(
         f"/running?msg=restore+scheduled+({job_id})",
         status_code=303,
+    )
+
+
+@router.get("/snapshots/{repo_id}/download")
+def snapshot_download(
+    request: Request,
+    repo_id: str,
+    snapshot_id: str,
+    path: str = "/",
+):
+    ctx = context(request)
+    if isinstance(ctx.content_reader, UnavailableContentReader):
+        raise ValidationError(
+            "plaintext download requires the encryption/restore module"
+        )
+    handle = ctx.open_repo(repo_id)
+    snapshots = handle.index.list_snapshots()
+    ids = {item.snapshot_id for item in snapshots}
+    if snapshot_id not in ids:
+        raise NotFoundError(
+            f"snapshot not found: repo={repo_id!r}, snapshot_id={snapshot_id!r}"
+        )
+    relative = normalize_ui_path(path)
+    view = handle.index.view_get(snapshot_id, relative)
+    if view is None:
+        raise NotFoundError(
+            f"path is not present in this snapshot: repo={repo_id!r}, "
+            f"snapshot_id={snapshot_id!r}, path={path!r}"
+        )
+    if view.version.entry_type == "FILE":
+        return RedirectResponse(
+            f"/restore/download?repo={quote(repo_id, safe='')}"
+            f"&snapshot={quote(snapshot_id, safe='')}"
+            f"&path={quote(display_path_bytes(relative), safe='')}",
+            status_code=303,
+        )
+    if view.version.entry_type != "DIRECTORY":
+        raise ValidationError(
+            f"only files and directories can be downloaded: "
+            f"repo={repo_id!r}, path={path!r}, type={view.version.entry_type}"
+        )
+    base = relative
+    if base != b"/" and not base.endswith(b"/"):
+        base += b"/"
+    temp_dir = Path(ctx.settings.paths.temp_dir)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f"nasb-download-{repo_id[:8]}-", suffix=".zip", dir=temp_dir
+    )
+    os.close(fd)
+    temp_path = Path(temp_name)
+    pin_id = f"web-{secrets.token_hex(8)}"
+    pinned = False
+    try:
+        service = ctx.repo_remote(repo_id)
+        service.pin_restore_snapshot(
+            pin_id=pin_id, snapshot_id=snapshot_id, reason="browser directory download"
+        )
+        pinned = True
+    except Exception:  # noqa: BLE001 - pin is best-effort when remote unavailable
+        pinned = False
+    try:
+        with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_STORED) as archive:
+            if base != b"/":
+                base_name = display_path_bytes(base).strip("/") + "/"
+                info = zipfile.ZipInfo(base_name)
+                info.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
+                archive.writestr(info, b"")
+            with contextlib.closing(
+                handle.index.view_entries(snapshot_id, prefix=base)
+            ) as iterator:
+                for entry in iterator:
+                    if not entry.path.startswith(base) or entry.path == base:
+                        continue
+                    relative_name = entry.path[len(base):]
+                    if not relative_name:
+                        continue
+                    name = display_path_bytes(relative_name)
+                    if base != b"/":
+                        name = display_path_bytes(base.strip(b"/")) + "/" + name
+                    info = zipfile.ZipInfo(name, date_time=_zip_date_time(entry.version.mtime_ns))
+                    mode = entry.version.mode & 0o7777
+                    if entry.version.entry_type == "DIRECTORY":
+                        info.filename = name.rstrip("/") + "/"
+                        info.external_attr = (stat.S_IFDIR | mode) << 16 | 0x10
+                        archive.writestr(info, b"")
+                    elif entry.version.entry_type == "SYMLINK":
+                        info.external_attr = (stat.S_IFLNK | mode) << 16
+                        archive.writestr(info, entry.version.link_target or b"")
+                    else:
+                        info.external_attr = (stat.S_IFREG | mode) << 16
+                        with archive.open(info, "w") as target:
+                            for chunk in ctx.content_reader.iter_plaintext(
+                                handle.index, snapshot_id, entry.path
+                            ):
+                                target.write(chunk)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp_path.unlink()
+        raise
+    finally:
+        if pinned:
+            with contextlib.suppress(Exception):
+                ctx.repo_remote(repo_id).release_restore(pin_id)
+    filename = (display_path_bytes(relative).strip("/").rsplit("/", 1)[-1] or "snapshot") + ".zip"
+    return FileResponse(
+        temp_path,
+        media_type="application/zip",
+        filename=filename,
+        background=BackgroundTask(_remove_temp_file, temp_path),
     )
 
 
@@ -1964,6 +2091,23 @@ def _zfs(request: Request, *, dataset: str | None = None):
             raise ValidationError("the explicit ZFS mount root belongs to the configured dataset only")
         settings = replace(settings, dataset=dataset)
     return ZfsAdapter(settings)
+
+
+def _zip_date_time(ns: int | None) -> tuple[int, int, int, int, int, int]:
+    if not ns:
+        return (1980, 1, 1, 0, 0, 0)
+    try:
+        value = time.localtime(ns / 1_000_000_000)
+    except (OverflowError, OSError, ValueError):
+        return (1980, 1, 1, 0, 0, 0)
+    if value.tm_year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (value.tm_year, value.tm_mon, value.tm_mday, value.tm_hour, value.tm_min, value.tm_sec)
+
+
+def _remove_temp_file(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def _db_size(path: Path) -> int:

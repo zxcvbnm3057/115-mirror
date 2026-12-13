@@ -251,6 +251,9 @@ class BackupExecutor:
         self._expected_upload_bytes = 0
         self._expected_lock = threading.Lock()
         self._scan_batch: list[tuple[Any, ...]] = []
+        self._resume_lookup_enabled = False
+        self._pack_cpu = 1
+        self._pack_executor: ThreadPoolExecutor | None = None
         self._last_progress_emit = 0.0
         with contextlib.suppress(Exception):
             self._faulted_objects = {
@@ -551,6 +554,12 @@ class BackupExecutor:
                 else {}
             )
             candidate_index.refresh_files()
+            self._resume_lookup_enabled = resume is not None
+            self._pack_cpu = available_cpu_count()
+            self._pack_executor = ThreadPoolExecutor(
+                max_workers=self._pack_cpu,
+                thread_name_prefix=f"nasb-pack-{self.repo_id[:8]}",
+            )
             self._start_checkpoint(candidate_path)
             self._start_uploader()
             scanner = SnapshotScanner(root)
@@ -840,6 +849,9 @@ class BackupExecutor:
         finally:
             self._stop_pipeline()
             self._stop_uploader()
+            if self._pack_executor is not None:
+                self._pack_executor.shutdown(wait=False, cancel_futures=True)
+                self._pack_executor = None
             if candidate_db is not None:
                 with contextlib.suppress(Exception):
                     candidate_db.close()
@@ -943,8 +955,12 @@ class BackupExecutor:
                 return old.content_id
         # A checkpointed candidate index can already hold a fully uploaded
         # content whose entry version was not committed before interruption.
-        resumable = index.find_content_by_identity(
-            fingerprint.size, fingerprint.sha1, fingerprint.blake3
+        resumable = (
+            index.find_content_by_identity(
+                fingerprint.size, fingerprint.sha1, fingerprint.blake3
+            )
+            if self._resume_lookup_enabled
+            else None
         )
         if resumable is not None:
             resumable_objects = {
@@ -1172,6 +1188,41 @@ class BackupExecutor:
             return None
         return sorted(candidates), deletions
 
+    def _pack_concurrency(self) -> int:
+        bps = 0.0
+        if self._upload_controller is not None:
+            bps, _ = self._upload_controller.metrics()
+        by_speed = 1 + int(bps / (8 * 1024 * 1024))
+        return max(1, min(self._pack_cpu, by_speed))
+
+    def _prepare_pending_member(
+        self, member: _PendingMember
+    ) -> tuple[EncryptedFileSource, BlockMember, FileContent]:
+        plaintext = _file_source(
+            os.fsencode(self._resolve_original_path(member.path))
+        )
+        try:
+            source = EncryptedFileSource.from_header(
+                plaintext, self.repo_key, member.header
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                plaintext.close()
+            raise
+        return (
+            source,
+            BlockMember(source, 0, member.cipher_size),
+            FileContent(
+                content_id=member.content_id,
+                plaintext_size=member.plaintext_size,
+                plaintext_sha1=member.plaintext_sha1,
+                plaintext_blake3=member.plaintext_blake3,
+                encrypted_size=member.cipher_size,
+                crypto_format_version=1,
+                encrypted_header=member.header,
+            ),
+        )
+
     def _flush_pending(self, index: IndexStore) -> None:
         if not self._pending:
             return
@@ -1179,45 +1230,34 @@ class BackupExecutor:
         self._pending.clear()
         self._pending_bytes = 0
         self._pending_target = 0
-        sources = []
+        if self._pack_executor is not None and len(members) > 1:
+            gate = threading.BoundedSemaphore(self._pack_concurrency())
+
+            def prepare(member: _PendingMember):
+                with gate:
+                    return self._prepare_pending_member(member)
+
+            prepared = list(self._pack_executor.map(prepare, members))
+        else:
+            prepared = [self._prepare_pending_member(member) for member in members]
         block_members = []
         contents = []
         segment_specs = []
         block_offset = 0
-        try:
-            for member in members:
-                plaintext = _file_source(
-                    os.fsencode(self._resolve_original_path(member.path))
-                )
-                source = EncryptedFileSource.from_header(
-                    plaintext, self.repo_key, member.header
-                )
-                sources.append(source)
-                self._open_sources.append(source)
-                block_members.append(BlockMember(source, 0, member.cipher_size))
-                contents.append(
-                    FileContent(
-                        content_id=member.content_id,
-                        plaintext_size=member.plaintext_size,
-                        plaintext_sha1=member.plaintext_sha1,
-                        plaintext_blake3=member.plaintext_blake3,
-                        encrypted_size=member.cipher_size,
-                        crypto_format_version=1,
-                        encrypted_header=member.header,
-                    )
-                )
-                segment_specs.append(
-                    (member.content_id, 0, 0, block_offset, member.cipher_size)
-                )
-                block_offset += member.cipher_size
-            self._enqueue_block(
-                index,
-                members=block_members,
-                contents=contents,
-                segment_specs=segment_specs,
+        for member, (source, block_member, content) in zip(members, prepared):
+            self._open_sources.append(source)
+            block_members.append(block_member)
+            contents.append(content)
+            segment_specs.append(
+                (member.content_id, 0, 0, block_offset, member.cipher_size)
             )
-        finally:
-            pass
+            block_offset += member.cipher_size
+        self._enqueue_block(
+            index,
+            members=block_members,
+            contents=contents,
+            segment_specs=segment_specs,
+        )
 
 
     # ------------------------------------------------------------- pipeline
