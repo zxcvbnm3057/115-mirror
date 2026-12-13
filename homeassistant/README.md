@@ -2,24 +2,39 @@
 
 `nasbackup_monitor` 是 Home Assistant 的自定义集成（custom component），轮询 NAS 115 Backup 的只读监控接口 `GET /api/monitor`，把同步任务、运行中作业和 115 状态映射为实体。它不需要管理员密码，不能修改服务端状态，只使用独立的 Bearer Token。
 
-- 组件目录：[`custom_components/nasbackup_monitor`](custom_components/nasbackup_monitor)
+- 组件目录：[`custom_components/nasbackup_monitor`](../custom_components/nasbackup_monitor)
 - 告警卡片示例：[`examples/nasbackup_alerts_card.yaml`](examples/nasbackup_alerts_card.yaml)
 - 监控接口说明：[`../docs/MONITOR_API.md`](../docs/MONITOR_API.md)
 
 ## 安装
 
-1. 把 `custom_components/nasbackup_monitor` 整个目录复制到 Home Assistant 配置目录的 `custom_components/` 下：
+### 通过 HACS（推荐）
 
-   ```bash
-   cp -r homeassistant/custom_components/nasbackup_monitor \
-     /path/to/homeassistant/config/custom_components/
+仓库根目录已经包含 HACS 集成所需的 `custom_components/nasbackup_monitor`，HACS 只会安装这个目录，不会影响仓库里的后端服务。
+
+1. 在 HACS 中打开 **集成** 页面。
+2. 右上角三个点 → **自定义仓库**，添加：
+
+   ```text
+   https://github.com/zxcvbnm3057/115-mirror
    ```
 
-2. 重启 Home Assistant。
-3. 打开 **设置 → 设备与服务 → 添加集成**，搜索 **NAS 115 Backup Monitor**。
-4. 填写服务地址和监控 Token，提交后集成会立即请求一次 `/api/monitor` 验证配置。
+   类别选择 **Integration**。
+3. 在 HACS 中搜索 **NAS 115 Backup Monitor**，点击 **下载**。
+4. 重启 Home Assistant。
+5. 打开 **设置 → 设备与服务 → 添加集成**，搜索 **NAS 115 Backup Monitor**。
+6. 填写服务地址和监控 Token，提交后集成会立即请求一次 `/api/monitor` 验证配置。
 
-> 本仓库不是纯 Home Assistant 集成仓库，不要把仓库根目录直接当作 HACS 集成源。上面的手动复制方式最可靠。
+如果 HACS 提示没有 Release：本仓库没有发布 Release 时，HACS 会使用默认分支的文件，仍可正常安装和更新。集成清单版本为 `1.0.0`。
+
+### 手动安装
+
+不使用 HACS 时，把 `custom_components/nasbackup_monitor` 整个目录复制到 Home Assistant 配置目录的 `custom_components/` 下，然后重启：
+
+```bash
+cp -r custom_components/nasbackup_monitor \
+  /path/to/homeassistant/config/custom_components/
+```
 
 ## 配置参数
 

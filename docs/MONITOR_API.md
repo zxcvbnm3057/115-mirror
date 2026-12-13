@@ -92,4 +92,4 @@ curl -s -H "Authorization: Bearer $TOKEN" http://192.168.137.70:8787/api/monitor
 
 ## Home Assistant
 
-仓库内有配套的只读 custom component：`homeassistant/custom_components/nasbackup_monitor`。它使用 `urlbase`（host + port）和 Bearer Token 配置，将 `tasks`、`jobs`、`cloud_115` 映射为实体，并提供基于 `custom:auto-entities` 和 Mushroom 的告警卡片示例。安装和实体说明见 [homeassistant/README.md](../homeassistant/README.md)。
+仓库内有配套的只读 custom component：`custom_components/nasbackup_monitor`，可通过 HACS 安装。它使用 `urlbase`（host + port）和 Bearer Token 配置，将 `tasks`、`jobs`、`cloud_115` 映射为实体，并提供基于 `custom:auto-entities` 和 Mushroom 的告警卡片示例。安装和实体说明见 [homeassistant/README.md](../homeassistant/README.md)。

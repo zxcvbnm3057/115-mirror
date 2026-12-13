@@ -23,4 +23,13 @@
 
 ## Home Assistant 监控
 
-仓库提供 Home Assistant 自定义集成 `nasbackup_monitor`，按 `urlbase` + Bearer Token 轮询只读接口 `/api/monitor`，为每个同步任务创建状态实体，并提供离线、失败任务和 115 冷却告警卡片示例。安装方式见 [homeassistant/README.md](homeassistant/README.md)。
+仓库根目录提供 HACS 可安装的 Home Assistant 自定义集成 `custom_components/nasbackup_monitor`，按 `urlbase` + Bearer Token 轮询只读接口 `/api/monitor`，为每个同步任务创建状态实体，并提供离线、失败任务和 115 冷却告警卡片示例。
+
+### HACS 安装
+
+1. HACS → 集成 → 右上角三个点 → **自定义仓库**。
+2. 添加 `https://github.com/zxcvbnm3057/115-mirror`，类别选 **Integration**。
+3. 搜索 **NAS 115 Backup Monitor** 并下载。
+4. 重启 Home Assistant，在 **设置 → 设备与服务 → 添加集成** 中配置服务地址和 Bearer Token。
+
+完整的配置参数、实体列表、卡片示例和排障说明见 [homeassistant/README.md](homeassistant/README.md)。
