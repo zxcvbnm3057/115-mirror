@@ -95,11 +95,11 @@
         <label class="check"><input type="checkbox" name="pack_small_files_enabled" value="yes" {% if pack_small_files_enabled %}checked{% endif %}> 启用小文件合包</label>
       </div>
       <details class="form-help advanced-settings">
-        <summary><span aria-hidden="true">ⓘ</span> 高级：自定义分片/合包上限（一般无需修改）</summary>
-        <p>实际大小由上传速度和延迟自适应；这里只设置硬上限。留空或 0 表示不修改当前上限。</p>
+        <summary><span aria-hidden="true">ⓘ</span> 高级：自定义分包/合包阈值（一般无需修改）</summary>
+        <p>大于此值的文件拆分为多个对象；小于等于此值的文件不会拆分。留空或 0 表示不修改当前阈值。</p>
       <div class="grid2">
         <div class="form-field">
-          <label>分片大小上限
+          <label>分包阈值
             <span class="unit-row">
               <input type="number" min="0" name="logical_block_max_bytes" value="{{ block_size[0] }}" placeholder="{{ block_size[0] }}" data-hint="{{ block_size[0] }}" aria-describedby="edit-task-split-help">
               <select name="logical_block_max_unit" aria-label="分片大小单位">
@@ -107,7 +107,7 @@
               </select>
             </span>
           </label>
-          <p class="field-help" id="edit-task-split-help">分片大小上限；实际大小按上传速度与延迟自适应。留空或 0 表示不修改。</p>
+          <p class="field-help" id="edit-task-split-help">大于此值的文件拆分为多个对象；小于等于此值的文件不会拆分。留空或 0 表示不修改。</p>
         </div>
         <div class="form-field">
           <label>分片字节浮动比例<input type="number" min="0" max="0.95" step="0.05" name="split_jitter_ratio" value="{{ '%.2f'|format(split_jitter) }}" placeholder="{{ '%.2f'|format(split_jitter) }}" data-hint="{{ '%.2f'|format(split_jitter) }}"></label>
@@ -116,7 +116,7 @@
       </div>
       <div class="grid2">
         <div class="form-field">
-          <label>合包目标下限
+          <label>合包阈值（小文件）
             <span class="unit-row">
               <input type="number" min="0" name="small_file_max_bytes" value="{{ small_size[0] }}" placeholder="{{ small_size[0] }}" data-hint="{{ small_size[0] }}" aria-describedby="edit-task-pack-help">
               <select name="small_file_max_unit" aria-label="合包大小单位">
@@ -124,7 +124,7 @@
               </select>
             </span>
           </label>
-          <p class="field-help" id="edit-task-pack-help">合包目标下限；任何能放进当前目标包的文件都会参与合包。实际大小按上传速度与延迟自适应。留空或 0 表示不修改。</p>
+          <p class="field-help" id="edit-task-pack-help">小于等于此值的文件参与合包，累计到该大小后上传；介于合包阈值和分包阈值之间的文件按原样单个上传。留空或 0 表示不修改。</p>
         </div>
         <div class="form-field">
           <label>合包字节浮动比例<input type="number" min="0" max="0.95" step="0.05" name="pack_jitter_ratio" value="{{ '%.2f'|format(pack_jitter) }}" placeholder="{{ '%.2f'|format(pack_jitter) }}" data-hint="{{ '%.2f'|format(pack_jitter) }}"></label>

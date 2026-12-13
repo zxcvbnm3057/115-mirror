@@ -27,7 +27,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from app.backup.blocks import BLOCK_HEADER_SIZE, BlockMember, LogicalBlockSource, jittered_size
+from app.backup.blocks import (
+    BLOCK_HEADER_SIZE,
+    BlockMember,
+    LogicalBlockSource,
+    jittered_size,
+)
 from app.backup.scanner import ScanReport, SnapshotScanner
 from app.backup.stages import (
     AdaptiveBlockSize,
@@ -359,6 +364,17 @@ class BackupExecutor:
                 latency,
             )
         return target
+
+    def _pack_target(self) -> int:
+        """Maximum payload bytes in one packed object."""
+        payload = max(0, self.small_file_max)
+        if payload and self.pack_jitter:
+            payload = max(payload, jittered_size(payload, self.pack_jitter))
+        return max(BLOCK_HEADER_SIZE + 1, BLOCK_HEADER_SIZE + payload)
+
+    def _split_target(self) -> int:
+        """Files larger than this are split into multiple objects."""
+        return max(BLOCK_HEADER_SIZE + 1, self.logical_block_max)
 
     def _update_task(self, task_id: str, **fields: Any) -> None:
         self.ledger.update_task(task_id, **fields)
@@ -1064,13 +1080,16 @@ class BackupExecutor:
                 ),
             )
         segments: tuple[int, ...] | None = None
-        if self.split_enabled:
-            target = max(self._block_target(), BLOCK_HEADER_SIZE + 1)
-            nominal = target - BLOCK_HEADER_SIZE
+        split_target = self._split_target()
+        if self.split_enabled and prepared.size > split_target:
+            nominal = split_target - BLOCK_HEADER_SIZE
             remaining = prepared.size
             lengths: list[int] = []
             while remaining > 0:
-                length = min(remaining, jittered_size(nominal, self.split_jitter))
+                length = min(
+                    remaining,
+                    max(nominal, jittered_size(nominal, self.split_jitter)),
+                )
                 lengths.append(length)
                 remaining -= length
             segments = tuple(lengths)
@@ -1160,35 +1179,28 @@ class BackupExecutor:
         header_raw = prepared.header
         cipher_size = prepared.cipher_size
         self._stages.start("PACK")
-        target = self._block_target()
-        # Any file that fits in the adaptive target can be packed.  The old
-        # fixed small-file threshold produced one upload object per multi-MB
-        # file and was the main throughput ceiling for mixed-size trees.
+        pack_target = self._pack_target()
+        self._stages.update(
+            "PACK",
+            message=f"合包目标 {pack_target / (1024 * 1024):.1f} MiB",
+        )
+        # Files below the configured pack threshold are packed until the
+        # threshold is reached.  Larger files stay as individual objects and
+        # are only split when they exceed the separate split threshold.
         can_pack = (
             self.pack_enabled
-            and BLOCK_HEADER_SIZE + cipher_size <= target
+            and cipher_size <= self.small_file_max
+            and BLOCK_HEADER_SIZE + cipher_size <= pack_target
         )
         if can_pack:
             if not self._pending:
-                self._pending_target = max(
-                    BLOCK_HEADER_SIZE + cipher_size,
-                    BLOCK_HEADER_SIZE + jittered_size(
-                        target - BLOCK_HEADER_SIZE,
-                        self.pack_jitter,
-                    ),
-                )
+                self._pending_target = pack_target
             elif (
                 BLOCK_HEADER_SIZE + self._pending_bytes + cipher_size
                 > self._pending_target
             ):
                 self._flush_pending(index)
-                self._pending_target = max(
-                    BLOCK_HEADER_SIZE + cipher_size,
-                    BLOCK_HEADER_SIZE + jittered_size(
-                        target - BLOCK_HEADER_SIZE,
-                        self.pack_jitter,
-                    ),
-                )
+                self._pending_target = pack_target
             self._pending.append(
                 _PendingMember(
                     content_id=content_id,
@@ -1260,16 +1272,19 @@ class BackupExecutor:
         offset = 0
         lengths = list(segments or ())
         if not lengths:
-            target = self._block_target()
-            nominal = target - BLOCK_HEADER_SIZE
-            while offset < source.size:
-                lengths.append(
-                    min(
-                        source.size - offset,
-                        jittered_size(nominal, self.split_jitter),
+            split_target = self._split_target()
+            if source.size <= split_target:
+                lengths = [source.size]
+            else:
+                nominal = split_target - BLOCK_HEADER_SIZE
+                while offset < source.size:
+                    lengths.append(
+                        min(
+                            source.size - offset,
+                            max(nominal, jittered_size(nominal, self.split_jitter)),
+                        )
                     )
-                )
-                offset += lengths[-1]
+                    offset += lengths[-1]
         offset = 0
         for segment_no, length in enumerate(lengths):
             if length <= 0 or offset + length > source.size:
@@ -1845,9 +1860,7 @@ class BackupExecutor:
         self._upload_queue.put(job, block.size)
         self._stages.update(
             "PACK",
-            message=(
-                f"目标包大小 {self._block_size.target_bytes / (1024 * 1024):.1f} MiB"
-            ),
+            message=f"已入队 {block.size / (1024 * 1024):.1f} MiB",
         )
         self._report("PROCESSING")
 

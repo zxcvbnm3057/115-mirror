@@ -625,7 +625,7 @@ def test_pack_small_files_exact_block_boundary(env):
         + _cipher_size(sizes[b"a.bin"], settings)
         + _cipher_size(sizes[b"b.bin"], settings)
     )
-    small_max = max(_cipher_size(size, settings) for size in sizes.values())
+    small_max = block_max - BLOCK_HEADER_SIZE
     ledger.set_config("pack_small_files_enabled", True)
     ledger.set_config("split_enabled", False)
     ledger.set_config("logical_block_max_bytes", block_max)
@@ -715,7 +715,9 @@ def test_packed_object_retained_while_any_member_referenced(env):
     ledger.set_config("logical_block_max_bytes", block_max)
     ledger.set_config("split_jitter_ratio", 0.0)
     ledger.set_config("pack_jitter_ratio", 0.0)
-    ledger.set_config("small_file_max_bytes", _cipher_size(10, settings))
+    ledger.set_config(
+        "small_file_max_bytes", block_max - BLOCK_HEADER_SIZE
+    )
     run_backup(env)
     packed = [
         item for item in env["index"].list_objects()
