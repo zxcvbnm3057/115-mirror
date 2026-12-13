@@ -53,7 +53,7 @@ from app.database.index import (
 )
 from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
-from app.database.schema import CREATE_SCAN_CURRENT_SQL, TaskStatus
+from app.database.schema import CREATE_SCAN_CURRENT_SQL, CREATE_SCAN_STATE_SQL, TaskStatus
 from app.errors import (
     AppError,
     BlockedError,
@@ -679,29 +679,73 @@ class BackupExecutor:
             )
             self._start_checkpoint(candidate_path)
             self._start_uploader()
-            scanner = SnapshotScanner(root)
-            incremental = (
-                self._incremental_candidates(
-                    previous, snapshot, root, old_view, candidate_index
-                )
-                if previous is not None
-                else None
+            checkpoint_rows = (
+                self._load_scan_checkpoint(candidate_db, task_id)
+                if resume is not None
+                else []
             )
+            scan_checkpoint_complete = (
+                resume is not None
+                and self._scan_checkpoint_complete(candidate_db, task_id)
+            )
+            restored_paths: set[bytes] = set()
+            incomplete_paths: list[bytes] = []
+            if resume is not None:
+                for row in checkpoint_rows:
+                    path = bytes(row["relative_path"])
+                    if row["entry_type"] == "FILE" and row["content_id"]:
+                        content = candidate_index.get_content(row["content_id"])
+                        if content is None or not self._content_complete(
+                            candidate_index, content
+                        ):
+                            incomplete_paths.append(path)
+                            continue
+                    restored_paths.add(path)
+            scanner = SnapshotScanner(root)
             diff_deletions: set[bytes] | None = None
             scan_total = 0
-            if incremental is None:
-                self._used_full_scan = True
-                scan_iterator = scanner.scan()
-                self._report("PROCESSING", message=f"full scan of {root}", force=True)
-            else:
-                candidates, diff_deletions = incremental
-                scan_total = len(candidates)
-                scan_iterator = scanner.scan_paths(candidates)
+            if scan_checkpoint_complete:
+                # The scan already finished before the interruption.  Only
+                # files whose content was not fully uploaded need hashing again;
+                # everything else is restored directly from the checkpoint.
+                scan_iterator = (
+                    scanner.scan_paths(incomplete_paths)
+                    if incomplete_paths
+                    else iter(())
+                )
+                scan_total = len(incomplete_paths)
                 self._report(
                     "PROCESSING",
-                    message=f"incremental scan: {scan_total} candidates",
+                    message=(
+                        "scan checkpoint complete; skipping rescan"
+                        if not incomplete_paths
+                        else f"scan checkpoint complete; rehashing {scan_total} unfinished file(s)"
+                    ),
                     force=True,
                 )
+            else:
+                incremental = (
+                    self._incremental_candidates(
+                        previous, snapshot, root, old_view, candidate_index
+                    )
+                    if previous is not None
+                    else None
+                )
+                if incremental is None:
+                    self._used_full_scan = True
+                    scan_iterator = scanner.scan()
+                    self._report(
+                        "PROCESSING", message=f"full scan of {root}", force=True
+                    )
+                else:
+                    candidates, diff_deletions = incremental
+                    scan_total = len(candidates)
+                    scan_iterator = scanner.scan_paths(candidates)
+                    self._report(
+                        "PROCESSING",
+                        message=f"incremental scan: {scan_total} candidates",
+                        force=True,
+                    )
             snapshot_id = uuid.uuid4().hex
             commit_order = (previous.commit_order + 1) if previous else 1
             snapshot_type = "INCREMENTAL" if previous else "BASE"
@@ -709,11 +753,11 @@ class BackupExecutor:
             entries: list[tuple[bytes, str, str | None]] = []
             seen_paths: set[bytes] = set()
             entry_count = 0
-            restored_paths: set[bytes] = set()
             restored_bytes = 0
             if resume is not None:
-                for row in self._load_scan_checkpoint(candidate_db, task_id):
+                for row in checkpoint_rows:
                     path = bytes(row["relative_path"])
+                    seen_paths.add(path)
                     content_id = row["content_id"]
                     if row["entry_type"] == "FILE" and content_id:
                         content = candidate_index.get_content(content_id)
@@ -745,15 +789,15 @@ class BackupExecutor:
                     if not unchanged:
                         versions.append(version)
                         entries.append((path, "UPSERT", version_id))
-                    seen_paths.add(path)
                     restored_paths.add(path)
                     entry_count += 1
                     self.files += 1 if row["entry_type"] == "FILE" else 0
-                if restored_paths:
+                if restored_paths and not scan_checkpoint_complete:
                     scan_iterator = (
                         item for item in scan_iterator if item.path not in restored_paths
                     )
                     scan_total = max(0, scan_total - len(restored_paths))
+                if restored_paths:
                     self._stages.update(
                         "SCAN_HASH",
                         add=restored_bytes,
@@ -816,6 +860,16 @@ class BackupExecutor:
             if scanner.errors:
                 raise AppError(
                     "snapshot scan was incomplete: " + "; ".join(scanner.errors[:5])
+                )
+            self._mark_scan_checkpoint_complete(candidate_db, task_id)
+            if scan_checkpoint_complete:
+                scan_stage = self._stages.snapshot()["SCAN_HASH"]
+                self._stages.update(
+                    "SCAN_HASH",
+                    done=scan_stage["done"],
+                    total=scan_stage["done"],
+                    message=f"{entry_count} 项（已恢复，跳过重扫）",
+                    state="done",
                 )
             if entry_count == 0:
                 self._update_task(task_id, phase="PROCESSING")
@@ -1548,12 +1602,33 @@ class BackupExecutor:
     def _ensure_scan_checkpoint(self, database: Database) -> None:
         with database.transaction() as conn:
             conn.execute(CREATE_SCAN_CURRENT_SQL)
+            conn.execute(CREATE_SCAN_STATE_SQL)
 
     def _create_scan_checkpoint(self, database: Database, task_id: str) -> None:
         with database.transaction() as conn:
             conn.execute(CREATE_SCAN_CURRENT_SQL)
+            conn.execute(CREATE_SCAN_STATE_SQL)
             conn.execute("DELETE FROM scan_current WHERE task_id = ?", (task_id,))
+            conn.execute(
+                "INSERT OR REPLACE INTO scan_state(task_id, complete) VALUES(?, 0)",
+                (task_id,),
+            )
         self._scan_batch = []
+
+    def _scan_checkpoint_complete(self, database: Database, task_id: str) -> bool:
+        row = database.connection.execute(
+            "SELECT complete FROM scan_state WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        return bool(row and int(row[0]))
+
+    def _mark_scan_checkpoint_complete(
+        self, database: Database, task_id: str
+    ) -> None:
+        with database.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO scan_state(task_id, complete) VALUES(?, 1)",
+                (task_id,),
+            )
 
     def _scan_checkpoint_row(
         self, task_id: str, item: Any, content_id: str | None, prepared: Any

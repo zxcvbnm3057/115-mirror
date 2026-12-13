@@ -433,6 +433,14 @@ SCHEMA_TABLES: tuple[str, ...] = (
 # ``scan_current`` is a task-scoped full-scan staging table.  It is created on
 # demand and dropped after reconciliation (requirement 7.4), so it is not part
 # of the permanently published schema.
+CREATE_SCAN_STATE_SQL: Final[str] = """
+CREATE TABLE IF NOT EXISTS scan_state (
+    task_id TEXT PRIMARY KEY,
+    complete INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+
 CREATE_SCAN_CURRENT_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS scan_current (
     task_id TEXT NOT NULL,
@@ -562,3 +570,4 @@ def create_scan_current(conn: sqlite3.Connection, *, replace: bool = False) -> N
 
 def drop_scan_current(conn: sqlite3.Connection) -> None:
     conn.execute(DROP_SCAN_CURRENT_SQL)
+    conn.execute("DROP TABLE IF EXISTS scan_state")

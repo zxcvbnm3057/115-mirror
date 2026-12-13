@@ -503,6 +503,11 @@ def test_backup_resumes_checkpoint_after_interruption(env):
     assert Path(task.temporary_index_path).is_file()
     assert env["index"].latest_snapshot() is None
 
+    messages: list[str] = []
+
+    def progress(phase, done, total, message, *, metrics=None):
+        messages.append(message)
+
     second = BackupExecutor(
         repo_id="backuprepo",
         dataset="tank/data",
@@ -516,8 +521,10 @@ def test_backup_resumes_checkpoint_after_interruption(env):
         settings=settings,
         repo_key=env["repo_key"],
         work_dir=env["tmp"] / "work-resume-2",
+        progress=progress,
     ).run()
     assert second.task_id == task.task_id
+    assert any("scan checkpoint complete" in message for message in messages)
     assert second.generation == 1
     assert second.files == 3
     assert second.scan.entries == 3
