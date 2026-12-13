@@ -119,7 +119,7 @@ def test_interrupt_running_tasks(ledger: LedgerStore):
     )
 
     abandoned = ledger.interrupt_running_tasks(now_ns=999)
-    assert {task.task_id for task in abandoned} == {"queued", "running", "blocked"}
+    assert {task.task_id for task in abandoned} == {"running", "blocked"}
     assert all(task.status == TaskStatus.ABANDONED for task in abandoned)
     assert all(task.finished_at_ns == 999 for task in abandoned)
     assert all(task.error_code == "INTERRUPTED" for task in abandoned)
@@ -127,6 +127,7 @@ def test_interrupt_running_tasks(ledger: LedgerStore):
 
     assert ledger.get_task("done").status == TaskStatus.COMPLETED
     assert ledger.get_task("done").finished_at_ns == 5
+    assert ledger.get_task("queued").status == TaskStatus.QUEUED
     assert ledger.get_task("running").status == TaskStatus.ABANDONED
     assert ledger.get_task("running").error_message == "process restarted"
 

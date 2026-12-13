@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import uuid
 from dataclasses import replace
 from typing import Any
 
 from app.backup.engine import BackupExecutor
+from app.database.ledger import TaskRecord
+from app.database.schema import TaskStatus
 from app.errors import BlockedError, OperationCancelled
 from app.snapshot.layout import RemoteLayout
-from app.snapshot.zfs import ZfsAdapter
+from app.snapshot.zfs import ZfsAdapter, snapshot_name
+from app.utils.time import utc_now_ns
 
 
 class ExecutableBackupEngine:
@@ -56,6 +60,56 @@ class ExecutableBackupEngine:
             except BaseException:
                 self._clear_controls(record.repo_id, event)
                 raise
+
+    def take_scheduled_snapshot(self, record) -> str:
+        """Create and hold a scheduled ZFS snapshot without starting upload.
+
+        The snapshot is registered as a QUEUED backup task.  Once the current
+        job finishes, the scheduler (or startup recovery) starts that task and
+        the executor uploads this exact snapshot instead of taking another one.
+        """
+        ctx = self.context
+        effective = ctx.effective_settings()
+        self._check_source_binding(effective.zfs, record.dataset)
+        handle = ctx.open_repo(record.repo_id)
+        queued = handle.ledger.list_tasks(limit=10, status=TaskStatus.QUEUED)
+        if len(queued) >= 3:
+            raise BlockedError(
+                "too many scheduled snapshots are already queued: "
+                f"repo_id={record.repo_id!r}, queued={len(queued)}"
+            )
+        zfs = ZfsAdapter(replace(effective.zfs, dataset=record.dataset))
+        task_id = uuid.uuid4().hex[:16]
+        name = snapshot_name(effective.zfs.snapshot_prefix, task_id)
+        snapshot = zfs.create_and_hold(name)
+        try:
+            handle.ledger.create_task(
+                TaskRecord(
+                    task_id=task_id,
+                    task_type="BACKUP",
+                    phase="QUEUED",
+                    status=TaskStatus.QUEUED,
+                    source_snapshot_guid=snapshot.guid,
+                    started_at_ns=utc_now_ns(),
+                    error_message=(
+                        "scheduled snapshot queued while the previous backup was running"
+                    ),
+                )
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                zfs.release(
+                    snapshot.full_name, expected_guid=snapshot.guid
+                )
+            with contextlib.suppress(Exception):
+                zfs.destroy_snapshot(snapshot, expected_guid=snapshot.guid)
+            raise
+        ctx.audit.record(
+            "task.snapshot_queued",
+            target=record.repo_id,
+            details={"task_id": task_id, "snapshot": snapshot.full_name},
+        )
+        return task_id
 
     def _clear_controls(self, repo_id: str, event: threading.Event) -> None:
         with self._lock:

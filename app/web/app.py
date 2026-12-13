@@ -7,6 +7,7 @@ import hmac
 import inspect
 import logging
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -85,6 +86,11 @@ def create_app(
         context.quota.start()
         if effective.web.scheduler_enabled:
             scheduler.start()
+            threading.Thread(
+                target=context.resume_interrupted_backups,
+                name="nasb-auto-resume",
+                daemon=True,
+            ).start()
         try:
             yield
         finally:
@@ -328,8 +334,8 @@ def _quote(value: str) -> str:
 
 def _install_template_helpers(templates: Jinja2Templates, display_timezone: str = "Asia/Shanghai") -> None:
     import datetime as dt
-    from zoneinfo import ZoneInfo
     from urllib.parse import quote
+    from zoneinfo import ZoneInfo
 
     from app.utils.time import format_duration, ns_to_datetime
 

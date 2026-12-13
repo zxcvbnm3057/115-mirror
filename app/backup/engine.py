@@ -104,6 +104,12 @@ class _ResumeState:
 
 
 @dataclass(frozen=True, slots=True)
+class _QueuedState:
+    task: TaskRecord
+    snapshot: SnapshotInfo
+
+
+@dataclass(frozen=True, slots=True)
 class _PreparedContent:
     fingerprint: Any
     header: bytes
@@ -253,6 +259,7 @@ class BackupExecutor:
         self._scan_batch: list[tuple[Any, ...]] = []
         self._resume_lookup_enabled = False
         self._resumed = False
+        self._deferred_snapshot = False
         self._pack_cpu = 1
         self._pack_executor: ThreadPoolExecutor | None = None
         self._last_progress_emit = 0.0
@@ -295,6 +302,7 @@ class BackupExecutor:
             "scan_complete": self._scan_complete,
             "expected_upload_bytes": self._expected_upload_bytes,
             "resumed": self._resumed,
+            "deferred_snapshot": self._deferred_snapshot,
         }
         try:
             self.progress(phase, done, total, message, metrics=metrics)
@@ -374,7 +382,47 @@ class BackupExecutor:
                 if task.task_id not in seen
             )
             resume = self._find_resume(candidates)
-            return self._run_locked(resume=resume)
+            queued = None if resume is not None else self._find_queued()
+            return self._run_locked(resume=resume, queued=queued)
+
+    def _find_queued(self) -> _QueuedState | None:
+        """Return the oldest scheduled snapshot waiting for upload."""
+        try:
+            tasks = self.ledger.list_tasks(limit=50, status=TaskStatus.QUEUED)
+        except Exception:  # noqa: BLE001 - ledger unavailable: fall back to a new run
+            return None
+        for task in sorted(tasks, key=lambda item: item.started_at_ns):
+            if task.task_type != "BACKUP" or not task.source_snapshot_guid:
+                continue
+            try:
+                snapshots = self.zfs.list_snapshots(
+                    prefix=f"{self.settings.zfs.snapshot_prefix}-{task.task_id}"
+                )
+                snapshot = next(
+                    (
+                        item
+                        for item in snapshots
+                        if item.guid == task.source_snapshot_guid
+                    ),
+                    None,
+                )
+            except Exception:  # noqa: BLE001 - snapshot lookup failure is treated as absent
+                snapshot = None
+            if snapshot is None:
+                with contextlib.suppress(Exception):
+                    self._update_task(
+                        task.task_id,
+                        status=TaskStatus.CANCELLED,
+                        phase="CANCELLED",
+                        finished_at_ns=utc_now_ns(),
+                        error_code="SNAPSHOT_MISSING",
+                        error_message=(
+                            "queued scheduled snapshot is missing; skipping this round"
+                        ),
+                    )
+                continue
+            return _QueuedState(task=task, snapshot=snapshot)
+        return None
 
     def _find_resume(self, abandoned: list[TaskRecord]) -> _ResumeState | None:
         """Find an interrupted backup with a usable candidate index + snapshot."""
@@ -465,21 +513,41 @@ class BackupExecutor:
             )
         service.preflight_publish()
 
-    def _run_locked(self, resume: _ResumeState | None = None) -> BackupOutcome:
+    def _run_locked(
+        self,
+        resume: _ResumeState | None = None,
+        queued: _QueuedState | None = None,
+    ) -> BackupOutcome:
         self._resumed = resume is not None
+        self._deferred_snapshot = queued is not None
         resume_task = resume.task if resume is not None else None
-        task_id = resume_task.task_id if resume_task is not None else uuid.uuid4().hex[:16]
-        started = resume_task.started_at_ns if resume_task is not None else utc_now_ns()
+        queued_task = queued.task if queued is not None else None
+        task_id = (
+            resume_task.task_id
+            if resume_task is not None
+            else queued_task.task_id
+            if queued_task is not None
+            else uuid.uuid4().hex[:16]
+        )
+        started = (
+            resume_task.started_at_ns
+            if resume_task is not None
+            else queued_task.started_at_ns
+            if queued_task is not None
+            else utc_now_ns()
+        )
         self._report(
             "PROCESSING",
             message=(
                 f"resuming interrupted backup {task_id}"
                 if resume_task is not None
+                else f"processing queued scheduled snapshot {task_id}"
+                if queued_task is not None
                 else "starting backup"
             ),
             force=True,
         )
-        if resume_task is None:
+        if resume_task is None and queued_task is None:
             self.ledger.create_task(
                 TaskRecord(
                     task_id=task_id,
@@ -489,7 +557,13 @@ class BackupExecutor:
                     started_at_ns=started,
                 )
             )
-        snapshot = resume.snapshot if resume is not None else None
+        snapshot = (
+            resume.snapshot
+            if resume is not None
+            else queued.snapshot
+            if queued is not None
+            else None
+        )
         candidate_path: Path | None = resume.candidate_path if resume is not None else None
         candidate_db: Database | None = None
         published = False
@@ -508,7 +582,7 @@ class BackupExecutor:
                     raise AppError(
                         "source dataset GUID no longer matches this repository"
                     )
-            if resume_task is None:
+            if resume_task is None and queued_task is None:
                 name = snapshot_name(self.settings.zfs.snapshot_prefix, task_id)
                 snapshot = self.zfs.create_and_hold(name)
                 self._update_task(
@@ -528,7 +602,7 @@ class BackupExecutor:
                 self._update_task(
                     task_id, temporary_index_path=str(candidate_path)
                 )
-            else:
+            elif resume_task is not None:
                 assert snapshot is not None and candidate_path is not None
                 self.zfs.ensure_hold(snapshot.full_name)
                 self._update_task(
@@ -549,11 +623,38 @@ class BackupExecutor:
                     message=f"resuming backup from {candidate_path.name}",
                     force=True,
                 )
+            elif queued_task is not None:
+                assert snapshot is not None
+                self.zfs.ensure_hold(snapshot.full_name)
+                self._update_task(
+                    task_id,
+                    status=TaskStatus.RUNNING,
+                    phase="PROCESSING",
+                    finished_at_ns=None,
+                    error_code=None,
+                    error_message=None,
+                )
+                root = self.zfs.snapshot_mount_path(
+                    snapshot.name,
+                    subdir=self.source_subdir.encode("utf-8") if self.source_subdir else None,
+                )
+                candidate_path = self.database.path.parent / (
+                    f".candidate-{task_id}.db"
+                )
+                self.database.backup_to(candidate_path)
+                self._update_task(
+                    task_id, temporary_index_path=str(candidate_path)
+                )
+                self._report(
+                    "PROCESSING",
+                    message=f"uploading queued snapshot {snapshot.name}",
+                    force=True,
+                )
             self.current_snapshot_root = os.fsencode(root)
 
             candidate_db = Database(
                 candidate_path,
-                create=resume is None,
+                create=resume is None and queued_task is None,
                 pragmas={"synchronous": "NORMAL"},
             )
             candidate_index = IndexStore(candidate_db, self.repo_id)

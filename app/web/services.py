@@ -54,6 +54,7 @@ class RestoreJobError(AppError):
 
 class BackupEngine(Protocol):
     def request_backup(self, record: RepositoryRecord) -> str: ...
+    def take_scheduled_snapshot(self, record: RepositoryRecord) -> str: ...
     def pause(self, repo_id: str) -> None: ...
     def resume(self, repo_id: str) -> None: ...
     def cancel(self, repo_id: str) -> None: ...
@@ -61,6 +62,9 @@ class BackupEngine(Protocol):
 
 class UnavailableBackupEngine:
     def request_backup(self, record: RepositoryRecord) -> str:
+        raise BlockedError("backup execution engine is not installed")
+
+    def take_scheduled_snapshot(self, record: RepositoryRecord) -> str:
         raise BlockedError("backup execution engine is not installed")
 
     def pause(self, repo_id: str) -> None:
@@ -595,6 +599,47 @@ class AppContext:
         with self._active_lock:
             job_id = self._active.get(repo_id)
         return self.progress.get(job_id) if job_id else None
+
+    def has_queued_backup(self, repo_id: str) -> bool:
+        handle = self.open_repo(repo_id)
+        return bool(handle.ledger.list_tasks(limit=1, status="QUEUED"))
+
+    def resume_interrupted_backups(self) -> list[str]:
+        """Start every interrupted backup that still has a usable checkpoint."""
+        started: list[str] = []
+        for record in self.registry.list():
+            if record.status != "ACTIVE":
+                continue
+            try:
+                handle = self.open_repo(record.repo_id)
+                handle.ledger.interrupt_running_tasks()
+                tasks = handle.ledger.list_tasks(limit=20)
+                resumable = any(
+                    (
+                        task.task_type == "BACKUP"
+                        and task.status == "ABANDONED"
+                        and task.temporary_index_path
+                        and Path(task.temporary_index_path).is_file()
+                    )
+                    or (
+                        task.task_type == "BACKUP"
+                        and task.status == "QUEUED"
+                        and bool(task.source_snapshot_guid)
+                    )
+                    for task in tasks
+                )
+                if not resumable or self.job_for_repo(record.repo_id) is not None:
+                    continue
+                self.request_backup(record.repo_id)
+                self.audit.record(
+                    "task.auto_resume", target=record.repo_id
+                )
+                started.append(record.repo_id)
+            except Exception as exc:  # noqa: BLE001 - one repo must not block startup
+                logger.warning(
+                    "cannot auto-resume backup for %s: %s", record.repo_id, exc
+                )
+        return started
 
     def has_active_job(self, repo_id: str) -> bool:
         with self._active_lock:

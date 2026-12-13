@@ -20,13 +20,13 @@
       <td><code>{{ row.record.schedule_cron or '仅手动' }}</code>{% if row.record.schedule_cron %}<br><small class="muted">{{ row.record.schedule_utc_offset_minutes | offsetformat }}</small>{% endif %}</td>
       <td>{{ row.record.max_remote_snapshots or '全部' }}</td>
       <td>本地 {{ row.snapshots }} / 远端 {{ row.remote_points }}</td>
-      <td>{% if row.last_task %}{{ ui.status(row.last_task.status) }}{% if row.last_task.status == 'ABANDONED' and row.last_task.temporary_index_path %}<br><small class="muted">可续传</small>{% endif %}<br><small class="muted">{{ row.last_task.started_at_ns | dtformat }}</small>{% else %}-{% endif %}</td>
+      <td>{% if row.last_task %}{{ ui.status(row.last_task.status) }}{% if (row.last_task.status == 'ABANDONED' and row.last_task.temporary_index_path) or row.last_task.status == 'QUEUED' %}<br><small class="muted">可续传</small>{% endif %}<br><small class="muted">{{ row.last_task.started_at_ns | dtformat }}</small>{% else %}-{% endif %}</td>
       <td class="actions">
         <a class="button tiny" href="/tasks/{{ row.record.repo_id }}">管理</a>
         {% if row.record.status == 'ACTIVE' %}
         <form method="post" action="/tasks/{{ row.record.repo_id }}/action" class="inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup">
-          <button class="button tiny primary" type="submit">{% if row.last_task and row.last_task.status == 'ABANDONED' and row.last_task.temporary_index_path %}继续{% else %}立即备份{% endif %}</button>
+          <button class="button tiny primary" type="submit">{% if row.last_task and ((row.last_task.status == 'ABANDONED' and row.last_task.temporary_index_path) or row.last_task.status == 'QUEUED') %}继续{% else %}立即备份{% endif %}</button>
         </form>
         {% endif %}
       </td>

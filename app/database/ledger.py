@@ -369,18 +369,18 @@ class LedgerStore:
     def interrupt_running_tasks(
         self, now_ns: int | None = None, *, conn: sqlite3.Connection | None = None
     ) -> list[TaskRecord]:
-        """Mark every non-terminal task ``ABANDONED`` and return their rows."""
+        """Mark running tasks ``ABANDONED`` while preserving queued snapshots."""
 
         timestamp = int(now_ns if now_ns is not None else utc_now_ns())
-        terminal = tuple(sorted(TERMINAL_TASK_STATUSES))
-        placeholders = ",".join("?" for _ in terminal)
+        keep = tuple(sorted({*TERMINAL_TASK_STATUSES, TaskStatus.QUEUED}))
+        placeholders = ",".join("?" for _ in keep)
         with self._write_conn(conn) as c:
             rows = c.execute(
                 "SELECT task_id, task_type, phase, status, source_snapshot_guid, "
                 "temporary_index_path, replacement_task_id, started_at_ns, "
                 "finished_at_ns, error_code, error_message FROM tasks "
                 f"WHERE status NOT IN ({placeholders})",
-                terminal,
+                keep,
             ).fetchall()
             abandoned = [
                 replace(
@@ -398,7 +398,7 @@ class LedgerStore:
                     "error_code = COALESCE(error_code, 'INTERRUPTED'), "
                     "error_message = COALESCE(error_message, 'process restarted') "
                     f"WHERE status NOT IN ({placeholders})",
-                    (TaskStatus.ABANDONED, timestamp, *terminal),
+                    (TaskStatus.ABANDONED, timestamp, *keep),
                 )
         return abandoned
 

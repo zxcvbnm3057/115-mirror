@@ -20,12 +20,13 @@ from app.cloud115.upload import UploadManager
 from app.config import RetentionSettings, ZfsSettings, load_settings
 from app.crypto.file import HEADER_FIXED_SIZE, WRAPPED_DEK_SIZE, ciphertext_size
 from app.database.index import IndexStore
-from app.database.ledger import LedgerStore
+from app.database.ledger import LedgerStore, TaskRecord
 from app.database.manager import Database
+from app.database.schema import TaskStatus
 from app.restore.engine import RestoreContentReader, RestoreExecutor
 from app.snapshot.catalog import CatalogCodec
 from app.snapshot.layout import RemoteLayout
-from app.snapshot.zfs import ZfsAdapter
+from app.snapshot.zfs import ZfsAdapter, snapshot_name
 from tests.fake115 import Fake115Config, Fake115Server
 
 REAL_115 = os.environ.get("NASB_REAL_115") == "1"
@@ -266,7 +267,11 @@ def test_cli_remote_recovery_needs_only_115_folder_and_dataset_key(env, monkeypa
     # A second fresh host operation can rebuild its GC candidate set from the
     # remote chain. A preview must not retire even a known superseded catalog.
     gc = ["remote", "gc", "--remote-root-id", env["layout"].root_id, "--key-stdin"]
-    catalog_names = lambda: {item.name for item in env["storage"].list_folder(env["layout"].catalogs_id)}
+    def catalog_names():
+        return {
+            item.name
+            for item in env["storage"].list_folder(env["layout"].catalogs_id)
+        }
     original = catalog_names()
     monkeypatch.setattr("sys.stdin", io.StringIO(env["repo_key"].hex() + "\n"))
     assert cli.main(gc) == 0
@@ -415,6 +420,40 @@ def test_restore_symlink_without_data_object(tmp_path):
     link = target / "link"
     assert link.is_symlink()
     assert os.readlink(link) == "../target"
+
+
+def test_backup_uploads_queued_scheduled_snapshot(env):
+    adapter = env["adapter"]
+    ledger = env["ledger"]
+    settings = env["settings"]
+    adapter.runner.set_live_tree("tank/data", {b"old.bin": b"old snapshot content"})
+    task_id = "queuedround1"
+    snapshot = adapter.create_and_hold(
+        snapshot_name(settings.zfs.snapshot_prefix, task_id)
+    )
+    ledger.create_task(
+        TaskRecord(
+            task_id=task_id,
+            task_type="BACKUP",
+            phase="QUEUED",
+            status=TaskStatus.QUEUED,
+            source_snapshot_guid=snapshot.guid,
+            started_at_ns=1,
+        )
+    )
+    # Data changes after the scheduled snapshot: the queued round must upload
+    # the pinned snapshot, not the newer live tree.
+    adapter.runner.set_live_tree("tank/data", {b"new.bin": b"new live content"})
+    outcome = run_backup(env)
+    assert outcome.task_id == task_id
+    assert outcome.files == 1
+    task = ledger.get_task(task_id)
+    assert task.status == TaskStatus.COMPLETED
+    latest = env["index"].latest_snapshot()
+    assert latest is not None and latest.source_snapshot_guid == snapshot.guid
+    paths = {entry.path for entry in env["index"].view_entries(latest.snapshot_id)}
+    assert b"/old.bin" in paths
+    assert b"/new.bin" not in paths
 
 
 def test_backup_resumes_checkpoint_after_interruption(env):

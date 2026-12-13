@@ -109,8 +109,36 @@ class BackupScheduler:
             if due > now:
                 continue
             if self.context.job_for_repo(record.repo_id) is not None:
-                # Repository busy: keep the due state so it runs once after the
-                # current task finishes.
+                # Previous upload is still running.  Preserve this schedule
+                # point as a pinned ZFS snapshot; upload it after the current
+                # job finishes instead of skipping the round.
+                snapshotter = getattr(
+                    self.context.backup_engine, "take_scheduled_snapshot", None
+                )
+                if snapshotter is None:
+                    continue
+                try:
+                    task_id = snapshotter(record)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "cannot queue scheduled snapshot for %s: %s",
+                        record.repo_id,
+                        exc,
+                    )
+                    continue
+                entry["last_fired_ns"] = now
+                entry["last_due_ns"] = due
+                fired.append(record.repo_id)
+                changed = True
+                self.context.alerts.emit(
+                    "SNAPSHOT_QUEUED",
+                    severity="INFO",
+                    repo_id=record.repo_id,
+                    message=(
+                        f"scheduled snapshot queued while previous backup is "
+                        f"running (task {task_id})"
+                    ),
+                )
                 continue
             try:
                 self.context.backup_engine.request_backup(record)
@@ -121,9 +149,37 @@ class BackupScheduler:
             entry["last_due_ns"] = due
             fired.append(record.repo_id)
             changed = True
+        # Drain scheduled snapshots even when their cron time is not due; this
+        # is how a queued round starts as soon as the previous upload ends.
+        for record in self.context.registry.list():
+            if record.status != "ACTIVE" or record.repo_id in fired:
+                continue
+            if self.context.job_for_repo(record.repo_id) is not None:
+                continue
+            if not self._has_queued(record.repo_id):
+                continue
+            try:
+                self.context.backup_engine.request_backup(record)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "queued backup could not start for %s: %s",
+                    record.repo_id,
+                    exc,
+                )
+                continue
+            fired.append(record.repo_id)
         if changed:
             self._save(state)
         return fired
+
+    def _has_queued(self, repo_id: str) -> bool:
+        checker = getattr(self.context, "has_queued_backup", None)
+        if checker is None:
+            return False
+        try:
+            return bool(checker(repo_id))
+        except Exception:  # noqa: BLE001 - do not let a probe stop the scheduler
+            return False
 
     def _load(self) -> dict[str, Any]:
         with FileLock(self.lock_path, timeout=10):

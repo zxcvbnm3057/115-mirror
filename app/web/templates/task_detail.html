@@ -3,15 +3,15 @@
 {% block title %}{{ record.name }} · 备份任务{% endblock %}
 {% block content %}
 {% set last_task = ledger_tasks[0] if ledger_tasks else none %}
-{% set resumable = last_task and last_task.status == 'ABANDONED' and last_task.temporary_index_path %}
+{% set resumable = last_task and ((last_task.status == 'ABANDONED' and last_task.temporary_index_path) or last_task.status == 'QUEUED') %}
 <div class="page-head">
   <div><h1>{{ record.name }} {{ ui.status(record.status) }}</h1>
     <p class="muted"><code>{{ record.dataset }}</code>{% if record.source_subdir %} / {{ record.source_subdir }}{% endif %} → 115 <code>{{ record.remote_root_id }}</code></p></div>
   <a class="button" href="/tasks">返回列表</a>
 </div>
-{% if job %}<div class="flash ok">当前任务：{{ ui.label(job.kind, ui.kinds) }} · {{ ui.phase(job.phase) }} · {{ job.message }}{% if job.metrics.get('resumed') %} <span class="badge info">续传</span>{% endif %}</div>{% endif %}
+{% if job %}<div class="flash ok">当前任务：{{ ui.label(job.kind, ui.kinds) }} · {{ ui.phase(job.phase) }} · {{ job.message }}{% if job.metrics.get('resumed') %} <span class="badge info">续传</span>{% elif job.metrics.get('deferred_snapshot') %} <span class="badge info">排队快照</span>{% endif %}</div>{% endif %}
 {% if not job and resumable %}
-<div class="flash warn">上次备份已中断，检查点仍然保留。点击“继续上次备份”开始续传；运行状态页出现带“续传”标记的备份任务后，才表示续传真正开始。</div>
+<div class="flash warn">{% if last_task.status == 'QUEUED' %}已按计划创建排队快照，等待上一轮备份结束后自动上传。也可以点击“立即上传排队快照”。{% else %}上次备份已中断，检查点仍然保留。点击“继续上次备份”开始续传；运行状态页出现带“续传”标记的备份任务后，才表示续传真正开始。{% endif %}</div>
 {% endif %}
 
 <div class="stat-grid">
@@ -30,7 +30,7 @@
     <div class="button-row">
       {% if record.status == 'ACTIVE' %}
         {% if not job and resumable %}
-        <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">继续上次备份</button></form>
+        <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">{% if last_task and last_task.status == 'QUEUED' %}立即上传排队快照{% else %}继续上次备份{% endif %}</button></form>
         {% else %}
         <form method="post" action="/tasks/{{ record.repo_id }}/action" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="action" value="backup"><button class="button primary" type="submit">立即备份</button></form>
         {% endif %}

@@ -38,10 +38,15 @@ def test_cron_validation_and_weekday():
 class _Engine:
     def __init__(self):
         self.calls = []
+        self.snapshot_calls = []
 
     def request_backup(self, record):
         self.calls.append(record.repo_id)
         return "job"
+
+    def take_scheduled_snapshot(self, record):
+        self.snapshot_calls.append(record.repo_id)
+        return "snap"
 
 
 class _Alerts:
@@ -58,6 +63,7 @@ class _Context:
         self.backup_engine = engine
         self.alerts = _Alerts()
         self.busy = busy
+        self.queued = False
         self.settings = SimpleNamespace(
             paths=SimpleNamespace(state_dir=registry.path.parent)
         )
@@ -65,8 +71,11 @@ class _Context:
     def job_for_repo(self, repo_id):
         return object() if self.busy else None
 
+    def has_queued_backup(self, repo_id):
+        return self.queued
 
-def test_scheduler_fires_once_and_skips_busy(tmp_path):
+
+def test_scheduler_queues_snapshot_when_busy(tmp_path):
     registry = RepositoryRegistry(tmp_path / "repositories.json")
     record = registry.create(
         name="scheduled",
@@ -87,7 +96,14 @@ def test_scheduler_fires_once_and_skips_busy(tmp_path):
     assert scheduler.tick(now) == []
     context.busy = True
     later = now + 120 * 1_000_000_000
-    assert scheduler.tick(later) == []
+    assert scheduler.tick(later) == [record.repo_id]
+    assert engine.snapshot_calls == [record.repo_id]
+    assert engine.calls == [record.repo_id]
+    # The queued snapshot starts as soon as the repository becomes idle.
+    context.busy = False
+    context.queued = True
+    assert scheduler.tick(later + 1_000_000_000) == [record.repo_id]
+    assert engine.calls == [record.repo_id, record.repo_id]
 
 
 class _MaintContext(_Context):
